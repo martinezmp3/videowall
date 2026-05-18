@@ -607,6 +607,20 @@ def _detect_ifaces():
 ETH_IFACE, WIFI_IFACE = _detect_ifaces()
 AP_CON = 'VideoWall-Hotspot'
 
+def _setup_ap_active():
+    """Return True if the VideoWall hotspot connection is currently active."""
+    try:
+        out = subprocess.check_output(
+            ['nmcli', '-t', '-f', 'NAME,DEVICE', 'con', 'show', '--active'],
+            text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            parts = line.split(':')
+            if len(parts) >= 2 and parts[0] == AP_CON and parts[1] == WIFI_IFACE:
+                return True
+    except Exception:
+        pass
+    return False
+
 # Background WiFi scan state
 import time as _time
 _wifi_scan_state: dict = {'status': 'idle', 'results': [], 'error': None}
@@ -1092,11 +1106,14 @@ def _known_ips():
         return set()
 
 def _tcp_reachable(ip, port=554, timeout=3):
+    """Return True if port open, None if actively refused, False if timed out."""
     try:
         with socket.create_connection((ip, port), timeout=timeout):
             return True
-    except Exception:
-        return False
+    except ConnectionRefusedError:
+        return None  # device is up, just no listener on this port
+    except OSError:
+        return False  # timed out or truly unreachable
 
 def _probe_rtsp(ip, username, password, paths, timeout=5):
     """Try RTSP paths in parallel; return first (url, info) found or (None, None)."""
@@ -1290,8 +1307,8 @@ def discovery_probe():
     pwd = request.form.get('password', '')
     if not ip:
         return jsonify({'ok': False, 'error': 'IP required'})
-    if not _tcp_reachable(ip, port=554, timeout=3):
-        return jsonify({'ok': False, 'error': f'No response on port 554 from {ip} — is the camera powered on and reachable?'})
+    if _tcp_reachable(ip, port=554, timeout=3) is False:
+        return jsonify({'ok': False, 'error': f'{ip} is not reachable — check the IP address and that the camera is on the same network'})
     main_url, info = _probe_rtsp(ip, usr, pwd, RTSP_MAIN_PATHS)
     auto_creds = None
     if not main_url:
