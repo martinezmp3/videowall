@@ -834,6 +834,12 @@ def wifi_connect():
     # a single-radio card can't be AP and client simultaneously
     subprocess.run(['nmcli','con','down',   AP_CON], capture_output=True, timeout=10)
     subprocess.run(['nmcli','con','delete', AP_CON], capture_output=True, timeout=10)
+    # Wait for the adapter to leave AP mode and switch back to managed,
+    # then rescan so NM knows about available networks before connecting.
+    _time.sleep(2)
+    subprocess.run(['nmcli','dev','wifi','rescan','ifname',WIFI_IFACE],
+                   timeout=8, check=False, capture_output=True)
+    _time.sleep(4)
     # Remove any stale saved profile first (prevents "Secrets required" error)
     subprocess.run(['nmcli','con','delete', ssid], capture_output=True, timeout=5)
     cmd = ['nmcli','dev','wifi','connect', ssid, 'ifname', WIFI_IFACE]
