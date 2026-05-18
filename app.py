@@ -830,17 +830,33 @@ def wifi_connect():
     pw   = request.form.get('password','')
     if not ssid:
         return jsonify({'ok': False, 'msg': 'SSID required'})
-    # If hotspot is active on the same adapter, stop it first —
-    # a single-radio card can't be AP and client simultaneously
-    subprocess.run(['nmcli','con','down',   AP_CON], capture_output=True, timeout=10)
-    subprocess.run(['nmcli','con','delete', AP_CON], capture_output=True, timeout=10)
-    # Wait for the adapter to leave AP mode and switch back to managed,
-    # then rescan so NM knows about available networks before connecting.
-    _time.sleep(2)
-    subprocess.run(['nmcli','dev','wifi','rescan','ifname',WIFI_IFACE],
-                   timeout=8, check=False, capture_output=True)
-    _time.sleep(4)
-    # Remove any stale saved profile first (prevents "Secrets required" error)
+
+    # When AP is active the client is connected through the hotspot.
+    # We must respond BEFORE tearing down the AP, otherwise the TCP connection
+    # drops before Flask sends the response and the browser sees "Request failed".
+    # Background thread handles the actual AP teardown + WiFi connect.
+    if _setup_ap_active():
+        def _connect_bg():
+            _time.sleep(1)  # grace period — lets the HTTP response reach the browser
+            subprocess.run(['nmcli','con','down',   AP_CON], capture_output=True, timeout=10)
+            subprocess.run(['nmcli','con','delete', AP_CON], capture_output=True, timeout=10)
+            _time.sleep(2)
+            subprocess.run(['nmcli','dev','wifi','rescan','ifname', WIFI_IFACE],
+                           timeout=8, check=False, capture_output=True)
+            _time.sleep(4)
+            subprocess.run(['nmcli','con','delete', ssid], capture_output=True, timeout=5)
+            cmd = ['nmcli','dev','wifi','connect', ssid, 'ifname', WIFI_IFACE]
+            if pw: cmd += ['password', pw]
+            try:
+                subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            except Exception:
+                pass
+        threading.Thread(target=_connect_bg, daemon=True).start()
+        return jsonify({'ok': True, 'ap_stopped': True, 'connecting': True,
+                        'ssid': ssid,
+                        'msg': f'VideoWall is connecting to "{ssid}". The hotspot will stop shortly.'})
+
+    # Synchronous path — not on AP, no connectivity loss expected
     subprocess.run(['nmcli','con','delete', ssid], capture_output=True, timeout=5)
     cmd = ['nmcli','dev','wifi','connect', ssid, 'ifname', WIFI_IFACE]
     if pw: cmd += ['password', pw]
@@ -849,7 +865,7 @@ def wifi_connect():
         ok = r.returncode == 0
         if ok:
             ip = _iface_ip(WIFI_IFACE) or 'unknown'
-            return jsonify({'ok': True, 'ap_stopped': True,
+            return jsonify({'ok': True, 'ap_stopped': False,
                             'msg': f'Connected to "{ssid}". VideoWall IP: {ip}',
                             'new_ip': ip})
         return jsonify({'ok': False, 'msg': (r.stdout or r.stderr).strip()})
@@ -1075,8 +1091,18 @@ def _known_ips():
     except Exception:
         return set()
 
-def _probe_rtsp(ip, username, password, paths, timeout=7):
-    for path in paths:
+def _tcp_reachable(ip, port=554, timeout=3):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+def _probe_rtsp(ip, username, password, paths, timeout=5):
+    """Try RTSP paths in parallel; return first (url, info) found or (None, None)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed as _asc
+
+    def _try(path):
         url = f'rtsp://{username}:{password}@{ip}:554{path}'
         try:
             r = subprocess.run(
@@ -1090,7 +1116,21 @@ def _probe_rtsp(ip, username, password, paths, timeout=7):
                     return url, {'codec': parts[0], 'w': int(parts[1]), 'h': int(parts[2])}
         except Exception:
             pass
-    return None, None
+        return None, None
+
+    ex = ThreadPoolExecutor(max_workers=min(len(paths), 5))
+    futures = {ex.submit(_try, p): p for p in paths}
+    result = (None, None)
+    try:
+        for f in _asc(futures, timeout=timeout + 3):
+            url, info = f.result()
+            if url:
+                result = (url, info)
+                break
+    except Exception:
+        pass
+    ex.shutdown(wait=False)
+    return result
 
 def _probe_rtsp_url(url, timeout=4):
     """Probe a full RTSP URL directly. Returns info dict or None."""
@@ -1159,13 +1199,19 @@ def _probe_nvr_channels(usr, pwd, main_url, sub_url):
         {'channel': 2, 'main_url': ch2_main,
          'sub_url': _build_channel_url(sub_url, 2) or '' if sub_url else ''},
     ]
-    for ch in range(3, 65):
+    # Probe channels 3-64 in parallel (8 workers, 2s each) — far faster than sequential
+    from concurrent.futures import ThreadPoolExecutor
+    def _check_ch(ch):
         ch_main = _build_channel_url(main_url, ch)
         if not ch_main:
+            return ch, None
+        return ch, ch_main if _probe_rtsp_url(ch_main, timeout=2) else None
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        ch_results = dict(ex.map(_check_ch, range(3, 65)))
+    for ch in range(3, 65):
+        if not ch_results.get(ch):
             break
-        if not _probe_rtsp_url(ch_main, timeout=3):
-            break
-        channels.append({'channel': ch, 'main_url': ch_main,
+        channels.append({'channel': ch, 'main_url': ch_results[ch],
                          'sub_url': _build_channel_url(sub_url, ch) or '' if sub_url else ''})
     return channels
 
@@ -1244,6 +1290,8 @@ def discovery_probe():
     pwd = request.form.get('password', '')
     if not ip:
         return jsonify({'ok': False, 'error': 'IP required'})
+    if not _tcp_reachable(ip, port=554, timeout=3):
+        return jsonify({'ok': False, 'error': f'No response on port 554 from {ip} — is the camera powered on and reachable?'})
     main_url, info = _probe_rtsp(ip, usr, pwd, RTSP_MAIN_PATHS)
     auto_creds = None
     if not main_url:

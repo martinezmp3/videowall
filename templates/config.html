@@ -1513,19 +1513,54 @@ function wifiConnect() {
   fetch('/api/network/wifi/connect', {method:'POST', body: fd}).then(r=>r.json()).then(d=>{
     sp.classList.add('d-none');
     if (d.ok && d.ap_stopped) {
-      msg.innerHTML = `<div class="alert alert-success py-2 mt-2">
-        <strong>Connected to "${ssid}"</strong><br>
-        VideoWall IP: <strong>${d.new_ip || 'check your router'}</strong><br>
-        <small>The hotspot has stopped. Reconnect your phone to <strong>${ssid}</strong> then open
-        <a href="http://videowall.local" target="_blank">http://videowall.local</a>
-        or <strong>https://${d.new_ip}</strong> to continue.</small>
-      </div>`;
+      // AP is stopping and VideoWall is joining the target network.
+      // Guide the user to reconnect and show a countdown redirect to videowall.local
       document.getElementById('wifi-connect-form').style.display = 'none';
+      msg.innerHTML = `<div class="alert alert-info py-2 mt-2" style="font-size:.84rem">
+        <strong>&#x1F4F6; Connecting to &ldquo;${ssid}&rdquo;&hellip;</strong><br>
+        The hotspot is stopping. Wait about 30 seconds, then:
+        <ol class="mb-1 mt-1">
+          <li>Join your phone/laptop to <strong>${ssid}</strong></li>
+          <li>Open <a href="http://videowall.local" target="_blank"><strong>http://videowall.local</strong></a></li>
+        </ol>
+        <div class="text-muted" style="font-size:.78rem">Redirecting automatically in <span id="vw-cdown">30</span> s&hellip;</div>
+      </div>`;
+      let ctr = 30;
+      const iv = setInterval(() => {
+        ctr--;
+        const el = document.getElementById('vw-cdown');
+        if (el) el.textContent = ctr;
+        if (ctr <= 0) { clearInterval(iv); window.location = 'http://videowall.local'; }
+      }, 1000);
     } else {
       msg.innerHTML = `<span class="${d.ok?'text-success':'text-danger'} small">${d.msg}</span>`;
       if (d.ok) { document.getElementById('wifi-connect-form').style.display='none'; loadNetStatus(); }
     }
-  }).catch(()=>{ sp.classList.add('d-none'); msg.innerHTML='<span class="text-danger small">Request failed</span>'; });
+  }).catch(()=>{
+    sp.classList.add('d-none');
+    if (onHotspot) {
+      // Expected — AP dropped before the response arrived. Show the same reconnect guide.
+      document.getElementById('wifi-connect-form').style.display = 'none';
+      msg.innerHTML = `<div class="alert alert-info py-2 mt-2" style="font-size:.84rem">
+        <strong>&#x1F4F6; Connecting to &ldquo;${ssid}&rdquo;&hellip;</strong><br>
+        The hotspot stopped. Wait about 30 seconds, then:
+        <ol class="mb-1 mt-1">
+          <li>Join your phone/laptop to <strong>${ssid}</strong></li>
+          <li>Open <a href="http://videowall.local" target="_blank"><strong>http://videowall.local</strong></a></li>
+        </ol>
+        <div class="text-muted" style="font-size:.78rem">Redirecting automatically in <span id="vw-cdown">30</span> s&hellip;</div>
+      </div>`;
+      let ctr = 30;
+      const iv = setInterval(() => {
+        ctr--;
+        const el = document.getElementById('vw-cdown');
+        if (el) el.textContent = ctr;
+        if (ctr <= 0) { clearInterval(iv); window.location = 'http://videowall.local'; }
+      }, 1000);
+    } else {
+      msg.innerHTML = '<span class="text-danger small">Request failed — try again.</span>';
+    }
+  });
 }
 
 function wifiDisconnect() {
