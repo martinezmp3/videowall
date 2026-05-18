@@ -33,10 +33,16 @@ PACKAGES=(
     nginx openssl
     vainfo intel-media-va-driver libva-drm2 libva-x11-2
     net-tools nmap fail2ban ufw
-    openssh-server rfkill
+    openssh-server rfkill wpasupplicant
     dpkg-dev gzip
     libnginx-mod-http-auth-pam
     libva-x11-2 libva-drm2
+    # WiFi firmware — covers Intel, Realtek, Atheros/Qualcomm, Broadcom,
+    # Ralink/MediaTek, Marvell chipsets (built-in and USB adapters)
+    firmware-iwlwifi firmware-realtek firmware-atheros
+    firmware-brcm80211 firmware-ralink firmware-mediatek firmware-libertas
+    # mDNS — lets users reach the device at videowall.local on any network
+    avahi-daemon libnss-mdns
 )
 
 echo ""
@@ -48,6 +54,11 @@ echo ""
 
 # ── Build dependencies ────────────────────────────────────────────────────────
 info "Checking build tools..."
+# Enable non-free-firmware so we can download WiFi firmware for all major chipsets
+if ! grep -q "non-free-firmware" /etc/apt/sources.list 2>/dev/null; then
+    sed -i 's/^deb \(.*\) bookworm main$/deb \1 bookworm main contrib non-free non-free-firmware/' /etc/apt/sources.list 2>/dev/null || true
+    echo "deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware" >> /etc/apt/sources.list
+fi
 apt-get update -qq > /dev/null 2>&1
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     xorriso isolinux syslinux-utils dpkg-dev wget \

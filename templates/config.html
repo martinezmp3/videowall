@@ -1293,13 +1293,34 @@ function wifiConnect() {
   const pw   = document.getElementById('wifi-pw').value;
   const sp   = document.getElementById('conn-spinner');
   const msg  = document.getElementById('wifi-conn-msg');
+  // Warn the user if they're on the hotspot — they'll be disconnected
+  const apBadge = document.getElementById('ap-badge');
+  const onHotspot = apBadge && apBadge.textContent.trim().toLowerCase().includes('active');
+  if (onHotspot && !confirm(
+    `You are currently connected via the VideoWall hotspot.\n\n` +
+    `Connecting to "${ssid}" will stop the hotspot. ` +
+    `You will be disconnected from this page.\n\n` +
+    `After connecting, join your phone to "${ssid}" and open:\n` +
+    `  http://videowall.local\n\nContinue?`
+  )) return;
   sp.classList.remove('d-none');
   msg.innerHTML = '<span class="text-muted small">Connecting... (up to 30 s)</span>';
   const fd = new FormData(); fd.append('ssid', ssid); fd.append('password', pw);
   fetch('/api/network/wifi/connect', {method:'POST', body: fd}).then(r=>r.json()).then(d=>{
     sp.classList.add('d-none');
-    msg.innerHTML = `<span class="${d.ok?'text-success':'text-danger'} small">${d.msg}</span>`;
-    if (d.ok) { document.getElementById('wifi-connect-form').style.display='none'; loadNetStatus(); }
+    if (d.ok && d.ap_stopped) {
+      msg.innerHTML = `<div class="alert alert-success py-2 mt-2">
+        <strong>Connected to "${ssid}"</strong><br>
+        VideoWall IP: <strong>${d.new_ip || 'check your router'}</strong><br>
+        <small>The hotspot has stopped. Reconnect your phone to <strong>${ssid}</strong> then open
+        <a href="http://videowall.local" target="_blank">http://videowall.local</a>
+        or <strong>https://${d.new_ip}</strong> to continue.</small>
+      </div>`;
+      document.getElementById('wifi-connect-form').style.display = 'none';
+    } else {
+      msg.innerHTML = `<span class="${d.ok?'text-success':'text-danger'} small">${d.msg}</span>`;
+      if (d.ok) { document.getElementById('wifi-connect-form').style.display='none'; loadNetStatus(); }
+    }
   }).catch(()=>{ sp.classList.add('d-none'); msg.innerHTML='<span class="text-danger small">Request failed</span>'; });
 }
 

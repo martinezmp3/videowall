@@ -73,6 +73,24 @@ def is_ap_active():
     except Exception:
         return False
 
+def get_ap_credentials():
+    """Read the actual SSID and password from the running NM hotspot connection."""
+    try:
+        out = subprocess.check_output(
+            ['nmcli', '-s', '-t', '-f',
+             '802-11-wireless.ssid,802-11-wireless-security.psk',
+             'con', 'show', 'VideoWall-Hotspot'],
+            text=True, stderr=subprocess.DEVNULL)
+        ssid, pw = 'VideoWall-Setup', 'jjsmart123'
+        for line in out.splitlines():
+            if line.startswith('802-11-wireless.ssid:'):
+                ssid = line.split(':', 1)[1].strip()
+            elif line.startswith('802-11-wireless-security.psk:'):
+                pw = line.split(':', 1)[1].strip()
+        return ssid, pw
+    except Exception:
+        return 'VideoWall-Setup', 'jjsmart123'
+
 def make_qr(url, size=380):
     if not HAVE_QR:
         return None
@@ -88,6 +106,7 @@ def make_qr(url, size=380):
 
 eth_ip    = get_eth_ip()
 ap_active = is_ap_active()
+ap_ssid, ap_pw = get_ap_credentials() if ap_active else ('VideoWall-Setup', 'jjsmart123')
 
 # ── Layout constants ──────────────────────────────────────────────────────────
 # When we have an IP and can show a QR code the right 420px are reserved for it.
@@ -155,9 +174,9 @@ if ap_active or (not eth_ip):
     if ap_active:
         text_l(COL_L + 46, Y1,      "Connect phone or laptop to WiFi:", font_step, MUTED)
         text_l(COL_L + 46, Y1 + 44, "Network:", font_body, MUTED)
-        text_l(COL_L + 220, Y1 + 40, "VideoWall-Setup", font_value, WHITE)
+        text_l(COL_L + 220, Y1 + 40, ap_ssid, font_value, WHITE)
         text_l(COL_L + 46, Y1 + 88, "Password:", font_body, MUTED)
-        text_l(COL_L + 220, Y1 + 84, "jjsmart123", font_value, GREEN)
+        text_l(COL_L + 220, Y1 + 84, ap_pw, font_value, GREEN)
         step1_h = 135
     else:
         text_l(COL_L + 46, Y1,      "Plug in an Ethernet cable:", font_step, MUTED)

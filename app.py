@@ -742,6 +742,10 @@ def wifi_connect():
     pw   = request.form.get('password','')
     if not ssid:
         return jsonify({'ok': False, 'msg': 'SSID required'})
+    # If hotspot is active on the same adapter, stop it first —
+    # a single-radio card can't be AP and client simultaneously
+    subprocess.run(['nmcli','con','down',   AP_CON], capture_output=True, timeout=10)
+    subprocess.run(['nmcli','con','delete', AP_CON], capture_output=True, timeout=10)
     # Remove any stale saved profile first (prevents "Secrets required" error)
     subprocess.run(['nmcli','con','delete', ssid], capture_output=True, timeout=5)
     cmd = ['nmcli','dev','wifi','connect', ssid, 'ifname', WIFI_IFACE]
@@ -749,7 +753,12 @@ def wifi_connect():
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         ok = r.returncode == 0
-        return jsonify({'ok': ok, 'msg': (r.stdout or r.stderr).strip()})
+        if ok:
+            ip = _iface_ip(WIFI_IFACE) or 'unknown'
+            return jsonify({'ok': True, 'ap_stopped': True,
+                            'msg': f'Connected to "{ssid}". VideoWall IP: {ip}',
+                            'new_ip': ip})
+        return jsonify({'ok': False, 'msg': (r.stdout or r.stderr).strip()})
     except subprocess.TimeoutExpired:
         return jsonify({'ok': False, 'msg': 'Connection timed out (30 s)'})
     except Exception as e:
@@ -781,6 +790,12 @@ def ap_start():
             'ssid', ssid, 'password', pw, 'band', 'bg'
         ], capture_output=True, text=True, timeout=20)
         if r.returncode == 0:
+            # Disable WPS so phones get a password prompt, not a confusing PIN dialog
+            subprocess.run(['nmcli','con','modify', AP_CON,
+                            '802-11-wireless-security.wps-method', '0'],
+                           capture_output=True)
+            subprocess.run(['nmcli','con','up', AP_CON], capture_output=True, timeout=10)
+            subprocess.run(['python3', '/opt/videowall/setup_screen_gen.py'], check=False)
             return jsonify({'ok': True, 'msg': f'AP "{ssid}" active — connect at 10.42.0.1'})
         return jsonify({'ok': False, 'msg': (r.stderr or r.stdout).strip()})
     except Exception as e:
