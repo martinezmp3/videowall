@@ -607,6 +607,53 @@ def _detect_ifaces():
 ETH_IFACE, WIFI_IFACE = _detect_ifaces()
 AP_CON = 'VideoWall-Hotspot'
 
+# Background WiFi scan state (used when scanning while AP is active)
+import time as _time
+_wifi_scan_state: dict = {'status': 'idle', 'results': [], 'error': None}
+
+def _wifi_scan_bg(restart_ap: bool, ap_ssid: str, ap_pw: str):
+    """Stop AP if needed, scan for networks, optionally restart AP."""
+    global _wifi_scan_state
+    try:
+        if restart_ap:
+            subprocess.run(['nmcli', 'con', 'down', AP_CON], capture_output=True, timeout=10)
+            _time.sleep(4)  # let adapter switch back to managed mode
+        subprocess.run(['nmcli', 'dev', 'wifi', 'rescan', 'ifname', WIFI_IFACE],
+                       timeout=8, check=False, stderr=subprocess.DEVNULL)
+        _time.sleep(3)
+        out = subprocess.check_output(
+            ['nmcli', '--terse', '-f', 'IN-USE,SSID,SIGNAL,SECURITY',
+             'dev', 'wifi', 'list', 'ifname', WIFI_IFACE],
+            text=True, timeout=10, stderr=subprocess.DEVNULL)
+        nets, seen = [], set()
+        for line in out.splitlines():
+            parts = line.split(':')
+            if len(parts) < 3: continue
+            ssid = parts[1].strip()
+            if not ssid or ssid in seen: continue
+            seen.add(ssid)
+            nets.append({'in_use': parts[0].strip() == '*', 'ssid': ssid,
+                         'signal': int(parts[2]) if parts[2].isdigit() else 0,
+                         'security': parts[3].strip() if len(parts) > 3 else ''})
+        nets.sort(key=lambda x: -x['signal'])
+        _wifi_scan_state = {'status': 'done', 'results': nets, 'error': None}
+    except Exception as e:
+        _wifi_scan_state = {'status': 'error', 'results': [], 'error': str(e)}
+    finally:
+        if restart_ap:
+            try:
+                subprocess.run(['nmcli', 'con', 'delete', AP_CON], capture_output=True, timeout=5)
+                subprocess.run([
+                    'nmcli', 'dev', 'wifi', 'hotspot',
+                    'ifname', WIFI_IFACE, 'con-name', AP_CON,
+                    'ssid', ap_ssid, 'password', ap_pw, 'band', 'bg',
+                ], capture_output=True, timeout=20)
+                subprocess.run(['nmcli', 'con', 'modify', AP_CON,
+                                '802-11-wireless-security.wps-method', '0'],
+                               capture_output=True)
+            except Exception:
+                pass
+
 def _iface_ip(iface):
     try:
         out = subprocess.check_output(['ip','addr','show', iface], text=True, stderr=subprocess.DEVNULL)
@@ -705,33 +752,74 @@ def net_eth():
 @app.route('/api/network/wifi/scan', methods=['POST'])
 @login_required
 def wifi_scan():
+    global _wifi_scan_state
     if not WIFI_IFACE:
         return jsonify({'ok': False, 'no_wifi': True,
                         'msg': 'No WiFi adapter detected. Connect this device via Ethernet cable.'})
+
+    # Detect if the hotspot is active on the same adapter
+    ap_on_wifi = False
     try:
-        subprocess.run(['nmcli','dev','wifi','rescan','ifname',WIFI_IFACE],
+        act = subprocess.check_output(
+            ['nmcli', '-t', '-f', 'NAME,DEVICE,STATE', 'con', 'show', '--active'],
+            text=True, stderr=subprocess.DEVNULL)
+        for line in act.splitlines():
+            parts = line.split(':')
+            if len(parts) >= 2 and parts[0] == AP_CON and parts[1] == WIFI_IFACE:
+                ap_on_wifi = True
+    except Exception:
+        pass
+
+    if ap_on_wifi:
+        # Single radio can't scan while in AP mode.
+        # Stop AP, scan in background, restart AP — takes ~15 s.
+        cur_ssid, cur_pw = 'VideoWall-Setup', 'jjsmart123'
+        try:
+            creds = subprocess.check_output(
+                ['nmcli', '-s', '-t', '-f',
+                 '802-11-wireless.ssid,802-11-wireless-security.psk',
+                 'con', 'show', AP_CON], text=True, stderr=subprocess.DEVNULL)
+            for line in creds.splitlines():
+                if line.startswith('802-11-wireless.ssid:'):
+                    cur_ssid = line.split(':', 1)[1].strip()
+                elif line.startswith('802-11-wireless-security.psk:'):
+                    cur_pw = line.split(':', 1)[1].strip()
+        except Exception:
+            pass
+        _wifi_scan_state = {'status': 'scanning', 'results': [], 'error': None}
+        threading.Thread(target=_wifi_scan_bg,
+                         args=(True, cur_ssid, cur_pw), daemon=True).start()
+        return jsonify({'ok': True, 'ap_restart': True,
+                        'msg': 'Scanning — hotspot will restart in ~15 s. '
+                               'Reconnect to VideoWall-Setup when prompted.'})
+
+    # Normal scan — no AP conflict
+    try:
+        subprocess.run(['nmcli', 'dev', 'wifi', 'rescan', 'ifname', WIFI_IFACE],
                        timeout=8, check=False, stderr=subprocess.DEVNULL)
         out = subprocess.check_output(
-            ['nmcli','--terse','-f','IN-USE,SSID,SIGNAL,SECURITY','dev','wifi','list','ifname',WIFI_IFACE],
+            ['nmcli', '--terse', '-f', 'IN-USE,SSID,SIGNAL,SECURITY',
+             'dev', 'wifi', 'list', 'ifname', WIFI_IFACE],
             text=True, timeout=10, stderr=subprocess.DEVNULL)
-        nets = []
-        seen = set()
+        nets, seen = [], set()
         for line in out.splitlines():
             parts = line.split(':')
             if len(parts) < 3: continue
             ssid = parts[1].strip()
             if not ssid or ssid in seen: continue
             seen.add(ssid)
-            nets.append({
-                'in_use':   parts[0].strip() == '*',
-                'ssid':     ssid,
-                'signal':   int(parts[2]) if parts[2].isdigit() else 0,
-                'security': parts[3].strip() if len(parts) > 3 else ''
-            })
+            nets.append({'in_use': parts[0].strip() == '*', 'ssid': ssid,
+                         'signal': int(parts[2]) if parts[2].isdigit() else 0,
+                         'security': parts[3].strip() if len(parts) > 3 else ''})
         nets.sort(key=lambda x: -x['signal'])
         return jsonify({'ok': True, 'networks': nets})
     except Exception as e:
         return jsonify({'ok': False, 'msg': str(e)})
+
+@app.route('/api/network/wifi/scan_status', methods=['GET'])
+@login_required
+def wifi_scan_status():
+    return jsonify(_wifi_scan_state)
 
 @app.route('/api/network/wifi/connect', methods=['POST'])
 @login_required

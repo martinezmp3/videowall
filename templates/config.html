@@ -1446,29 +1446,85 @@ function saveEth() {
   document.body.appendChild(form); form.submit();
 }
 
+let _wifiScanPoll = null;
+
 function wifiScan() {
-  const sp = document.getElementById('scan-spinner');
+  const sp   = document.getElementById('scan-spinner');
   const list = document.getElementById('wifi-net-list');
   sp.classList.remove('d-none');
   list.innerHTML = '<p class="text-muted small">Scanning...</p>';
-  fetch('/api/network/wifi/scan', {method:'POST'}).then(r=>r.json()).then(d=>{
-    sp.classList.add('d-none');
-    if (!d.ok) {
-      list.innerHTML = `<div class="alert alert-${d.no_wifi ? 'warning' : 'danger'} py-2">${d.msg}</div>`;
-      return;
-    }
-    if (!d.networks.length) { list.innerHTML = '<p class="text-muted small">No networks found.</p>'; return; }
-    list.innerHTML = d.networks.map(n => {
-      const bars = n.signal > 70 ? '▂▄▆█' : n.signal > 40 ? '▂▄▆_' : n.signal > 20 ? '▂▄__' : '▂___';
-      const lock = n.security && n.security !== '--' ? '🔒 ' : '';
-      const active = n.in_use ? ' border-success' : '';
-      return `<div class="d-flex justify-content-between align-items-center p-2 mb-1 rounded border${active}" style="background:#161b22;cursor:pointer" onclick="selectWifi('${n.ssid.replace(/'/g,"\'")}')">
-        <span><strong style="color:#e6edf3">${lock}${n.ssid}</strong> <small class="text-muted">${n.security||''}</small></span>
-        <span class="text-success small">${bars} ${n.signal}%</span>
+
+  fetch('/api/network/wifi/scan', {method:'POST'})
+    .then(r => r.json())
+    .then(d => {
+      if (!d.ok) {
+        sp.classList.add('d-none');
+        list.innerHTML = `<div class="alert alert-${d.no_wifi?'warning':'danger'} py-2">${d.msg}</div>`;
+        return;
+      }
+      if (d.ap_restart) {
+        // Hotspot stopped to scan — phone will briefly disconnect, then reconnect
+        list.innerHTML = `<div class="alert alert-info py-2">
+          <strong>Scanning for networks&hellip;</strong><br>
+          The hotspot paused briefly. <strong>Reconnect your device to VideoWall-Setup</strong>
+          &mdash; this list will appear automatically (~15 s).
+        </div>`;
+        _wifiScanPoll = setInterval(_pollWifiScan, 2000);
+        return;
+      }
+      // Immediate results (no AP conflict)
+      sp.classList.add('d-none');
+      _renderWifiNetworks(d.networks);
+      loadNetStatus();
+    })
+    .catch(() => {
+      // Connection dropped because hotspot restarted — expected, start polling
+      list.innerHTML = `<div class="alert alert-info py-2">
+        <strong>Scanning&hellip;</strong> Reconnect to <strong>VideoWall-Setup</strong>
+        &mdash; results will appear automatically.
       </div>`;
-    }).join('');
-    loadNetStatus();
-  }).catch(e=>{ sp.classList.add('d-none'); });
+      _wifiScanPoll = setInterval(_pollWifiScan, 2000);
+    });
+}
+
+function _pollWifiScan() {
+  fetch('/api/network/wifi/scan_status')
+    .then(r => r.json())
+    .then(d => {
+      if (d.status === 'done') {
+        clearInterval(_wifiScanPoll); _wifiScanPoll = null;
+        document.getElementById('scan-spinner').classList.add('d-none');
+        _renderWifiNetworks(d.results);
+        loadNetStatus();
+      } else if (d.status === 'error') {
+        clearInterval(_wifiScanPoll); _wifiScanPoll = null;
+        document.getElementById('scan-spinner').classList.add('d-none');
+        document.getElementById('wifi-net-list').innerHTML =
+          `<div class="alert alert-danger py-2">Scan error: ${d.error||'unknown'}</div>`;
+      }
+      // status === 'scanning' → keep polling
+    })
+    .catch(() => { /* still offline — keep polling */ });
+}
+
+function _renderWifiNetworks(networks) {
+  const list = document.getElementById('wifi-net-list');
+  if (!networks || !networks.length) {
+    list.innerHTML = '<p class="text-muted small">No networks found.</p>';
+    return;
+  }
+  list.innerHTML = networks.map(n => {
+    const bars   = n.signal > 70 ? '▂▄▆█' : n.signal > 40 ? '▂▄▆_' : n.signal > 20 ? '▂▄__' : '▂___';
+    const lock   = n.security && n.security !== '--' ? '&#x1F512; ' : '';
+    const active = n.in_use ? ' border-success' : '';
+    return `<div class="d-flex justify-content-between align-items-center p-2 mb-1 rounded border${active}"
+              style="background:#161b22;cursor:pointer"
+              onclick="selectWifi('${n.ssid.replace(/\\/g,'\\\\').replace(/'/g,"\\'")}')">
+      <span><strong style="color:#e6edf3">${lock}${n.ssid}</strong>
+            <small class="text-muted ms-1">${n.security||''}</small></span>
+      <span class="text-success small">${bars} ${n.signal}%</span>
+    </div>`;
+  }).join('');
 }
 
 function selectWifi(ssid) {
