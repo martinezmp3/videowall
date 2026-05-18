@@ -1065,7 +1065,7 @@ def _probe_nvr_channels(usr, pwd, main_url, sub_url):
         {'channel': 2, 'main_url': ch2_main,
          'sub_url': _build_channel_url(sub_url, 2) or '' if sub_url else ''},
     ]
-    for ch in range(3, 17):
+    for ch in range(3, 65):
         ch_main = _build_channel_url(main_url, ch)
         if not ch_main:
             break
