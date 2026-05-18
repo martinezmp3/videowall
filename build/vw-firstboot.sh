@@ -248,9 +248,15 @@ run_step 1 bash -c '
         vainfo intel-media-va-driver libva-drm2 libva-x11-2 \
         net-tools nmap fail2ban ufw \
         openssh-server rfkill \
-        avahi-daemon libnss-mdns \
-        firmware-iwlwifi firmware-realtek firmware-atheros \
-        firmware-brcm80211 firmware-ralink firmware-mediatek firmware-libertas
+        avahi-daemon libnss-mdns
+    # Install WiFi firmware packages individually — skip any not in the cache
+    # so a missing package for one chipset never breaks the whole install
+    for fw in firmware-iwlwifi firmware-realtek firmware-atheros \
+               firmware-brcm80211 firmware-ralink firmware-mediatek \
+               firmware-libertas firmware-misc-nonfree; do
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            "$fw" 2>/dev/null || true
+    done
 '
 
 # ── Step 2: Python packages ───────────────────────────────────────────────────

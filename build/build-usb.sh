@@ -46,7 +46,7 @@ WIFI_FIRMWARE=(
     firmware-atheros
     firmware-brcm80211
     firmware-ralink
-    firmware-mediatek
+    firmware-misc-nonfree
     firmware-libertas
 )
 
