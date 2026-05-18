@@ -29,7 +29,7 @@ PACKAGES=(
     mpv ffmpeg
     xorg xserver-xorg x11-xserver-utils xdotool xinit
     feh scrot
-    network-manager wpasupplicant dnsmasq-base
+    network-manager wpasupplicant dnsmasq-base iw
     nginx openssl
     vainfo intel-media-va-driver libva-drm2 libva-x11-2
     net-tools nmap fail2ban ufw

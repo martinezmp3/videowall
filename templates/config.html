@@ -1462,28 +1462,20 @@ function wifiScan() {
         list.innerHTML = `<div class="alert alert-${d.no_wifi?'warning':'danger'} py-2">${d.msg}</div>`;
         return;
       }
-      if (d.ap_restart) {
-        // Hotspot stopped to scan — phone will briefly disconnect, then reconnect
-        list.innerHTML = `<div class="alert alert-info py-2">
-          <strong>Scanning for networks&hellip;</strong><br>
-          The hotspot paused briefly. <strong>Reconnect your device to VideoWall-Setup</strong>
-          &mdash; this list will appear automatically (~15 s).
-        </div>`;
+      if (d.bg) {
+        // Virtual-interface scan running in background — AP stays up, just poll
+        list.innerHTML = '<p class="text-muted small">Scanning nearby networks&hellip;</p>';
         _wifiScanPoll = setInterval(_pollWifiScan, 2000);
         return;
       }
-      // Immediate results (no AP conflict)
+      // Immediate results
       sp.classList.add('d-none');
       _renderWifiNetworks(d.networks);
       loadNetStatus();
     })
     .catch(() => {
-      // Connection dropped because hotspot restarted — expected, start polling
-      list.innerHTML = `<div class="alert alert-info py-2">
-        <strong>Scanning&hellip;</strong> Reconnect to <strong>VideoWall-Setup</strong>
-        &mdash; results will appear automatically.
-      </div>`;
-      _wifiScanPoll = setInterval(_pollWifiScan, 2000);
+      sp.classList.add('d-none');
+      list.innerHTML = '<div class="alert alert-danger py-2">Scan request failed.</div>';
     });
 }
 

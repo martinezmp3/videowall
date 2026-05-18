@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, re, io, signal as _signal, subprocess, socket, yaml, psutil, hashlib, secrets, json, smtplib, threading
+import os, re, io, signal as _signal, subprocess, socket, yaml, psutil, hashlib, secrets, json, smtplib, threading, shutil
 from pathlib import Path
 from datetime import datetime
 from email.mime.text import MIMEText
@@ -607,52 +607,65 @@ def _detect_ifaces():
 ETH_IFACE, WIFI_IFACE = _detect_ifaces()
 AP_CON = 'VideoWall-Hotspot'
 
-# Background WiFi scan state (used when scanning while AP is active)
+# Background WiFi scan state
 import time as _time
 _wifi_scan_state: dict = {'status': 'idle', 'results': [], 'error': None}
 
-def _wifi_scan_bg(restart_ap: bool, ap_ssid: str, ap_pw: str):
-    """Stop AP if needed, scan for networks, optionally restart AP."""
+def _wifi_scan_via_vif() -> list:
+    """Scan for WiFi networks using a temporary virtual interface.
+
+    Intel iwlwifi supports AP + managed concurrently on the same radio
+    (up to 2 channels).  We spin up a short-lived managed interface,
+    scan with iw, parse the results, then delete the interface.
+    The AP is never interrupted.
+    """
+    SCAN_IF = 'wlan_scan'
+    try:
+        subprocess.run(['iw', 'phy', 'phy0', 'interface', 'add', SCAN_IF, 'type', 'managed'],
+                       capture_output=True, timeout=5)
+        subprocess.run(['ip', 'link', 'set', SCAN_IF, 'up'], capture_output=True, timeout=5)
+        # Keep NM away from this temporary interface
+        subprocess.run(['nmcli', 'dev', 'set', SCAN_IF, 'managed', 'no'],
+                       capture_output=True, timeout=5)
+        _time.sleep(0.5)
+        out = subprocess.check_output(
+            ['iw', 'dev', SCAN_IF, 'scan'],
+            text=True, timeout=15, stderr=subprocess.DEVNULL)
+        return _parse_iw_scan(out)
+    finally:
+        subprocess.run(['iw', 'dev', SCAN_IF, 'del'], capture_output=True, timeout=5)
+
+def _parse_iw_scan(raw: str) -> list:
+    nets, seen = [], set()
+    cur: dict = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if line.startswith('BSS '):
+            if cur.get('ssid') and cur['ssid'] not in seen:
+                seen.add(cur['ssid']); nets.append(cur)
+            cur = {'ssid': '', 'signal': 0, 'security': '', 'in_use': False, 'freq': 0}
+        elif line.startswith('SSID:'):
+            cur['ssid'] = line[5:].strip()
+        elif line.startswith('signal:'):
+            try: cur['signal'] = int(float(line.split(':')[1].strip().split()[0]) + 100)
+            except Exception: pass
+        elif line.startswith('freq:'):
+            try: cur['freq'] = int(line.split(':')[1].strip())
+            except Exception: pass
+        elif 'WPA' in line or 'RSN' in line or 'Privacy' in line:
+            cur['security'] = 'WPA2'
+    if cur.get('ssid') and cur['ssid'] not in seen:
+        nets.append(cur)
+    return sorted([n for n in nets if n['ssid']], key=lambda x: -x['signal'])
+
+def _wifi_scan_bg_vif():
+    """Run the virtual-interface scan in a background thread."""
     global _wifi_scan_state
     try:
-        if restart_ap:
-            subprocess.run(['nmcli', 'con', 'down', AP_CON], capture_output=True, timeout=10)
-            _time.sleep(4)  # let adapter switch back to managed mode
-        subprocess.run(['nmcli', 'dev', 'wifi', 'rescan', 'ifname', WIFI_IFACE],
-                       timeout=8, check=False, stderr=subprocess.DEVNULL)
-        _time.sleep(3)
-        out = subprocess.check_output(
-            ['nmcli', '--terse', '-f', 'IN-USE,SSID,SIGNAL,SECURITY',
-             'dev', 'wifi', 'list', 'ifname', WIFI_IFACE],
-            text=True, timeout=10, stderr=subprocess.DEVNULL)
-        nets, seen = [], set()
-        for line in out.splitlines():
-            parts = line.split(':')
-            if len(parts) < 3: continue
-            ssid = parts[1].strip()
-            if not ssid or ssid in seen: continue
-            seen.add(ssid)
-            nets.append({'in_use': parts[0].strip() == '*', 'ssid': ssid,
-                         'signal': int(parts[2]) if parts[2].isdigit() else 0,
-                         'security': parts[3].strip() if len(parts) > 3 else ''})
-        nets.sort(key=lambda x: -x['signal'])
+        nets = _wifi_scan_via_vif()
         _wifi_scan_state = {'status': 'done', 'results': nets, 'error': None}
     except Exception as e:
         _wifi_scan_state = {'status': 'error', 'results': [], 'error': str(e)}
-    finally:
-        if restart_ap:
-            try:
-                subprocess.run(['nmcli', 'con', 'delete', AP_CON], capture_output=True, timeout=5)
-                subprocess.run([
-                    'nmcli', 'dev', 'wifi', 'hotspot',
-                    'ifname', WIFI_IFACE, 'con-name', AP_CON,
-                    'ssid', ap_ssid, 'password', ap_pw, 'band', 'bg',
-                ], capture_output=True, timeout=20)
-                subprocess.run(['nmcli', 'con', 'modify', AP_CON,
-                                '802-11-wireless-security.wps-method', '0'],
-                               capture_output=True)
-            except Exception:
-                pass
 
 def _iface_ip(iface):
     try:
@@ -771,29 +784,19 @@ def wifi_scan():
         pass
 
     if ap_on_wifi:
-        # Single radio can't scan while in AP mode.
-        # Stop AP, scan in background, restart AP — takes ~15 s.
-        cur_ssid, cur_pw = 'VideoWall-Setup', 'jjsmart123'
-        try:
-            creds = subprocess.check_output(
-                ['nmcli', '-s', '-t', '-f',
-                 '802-11-wireless.ssid,802-11-wireless-security.psk',
-                 'con', 'show', AP_CON], text=True, stderr=subprocess.DEVNULL)
-            for line in creds.splitlines():
-                if line.startswith('802-11-wireless.ssid:'):
-                    cur_ssid = line.split(':', 1)[1].strip()
-                elif line.startswith('802-11-wireless-security.psk:'):
-                    cur_pw = line.split(':', 1)[1].strip()
-        except Exception:
-            pass
-        _wifi_scan_state = {'status': 'scanning', 'results': [], 'error': None}
-        threading.Thread(target=_wifi_scan_bg,
-                         args=(True, cur_ssid, cur_pw), daemon=True).start()
-        return jsonify({'ok': True, 'ap_restart': True,
-                        'msg': 'Scanning — hotspot will restart in ~15 s. '
-                               'Reconnect to VideoWall-Setup when prompted.'})
+        # Intel iwlwifi supports AP + managed concurrently (same radio, ≤2 channels).
+        # Spin up a temporary virtual interface and scan without touching the AP.
+        if shutil.which('iw'):
+            global _wifi_scan_state
+            _wifi_scan_state = {'status': 'scanning', 'results': [], 'error': None}
+            threading.Thread(target=_wifi_scan_bg_vif, daemon=True).start()
+            return jsonify({'ok': True, 'bg': True,
+                            'msg': 'Scanning in background — AP stays up.'})
+        # Fallback for hardware without iw / virtual-interface support:
+        # just return what the driver cache has (may only show own AP)
+        pass
 
-    # Normal scan — no AP conflict
+    # Normal scan (no AP active, or iw unavailable)
     try:
         subprocess.run(['nmcli', 'dev', 'wifi', 'rescan', 'ifname', WIFI_IFACE],
                        timeout=8, check=False, stderr=subprocess.DEVNULL)
