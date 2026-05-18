@@ -783,18 +783,15 @@ def wifi_scan():
     except Exception:
         pass
 
-    if ap_on_wifi:
-        # Intel iwlwifi supports AP + managed concurrently (same radio, ≤2 channels).
-        # Spin up a temporary virtual interface and scan without touching the AP.
-        if shutil.which('iw'):
-            global _wifi_scan_state
-            _wifi_scan_state = {'status': 'scanning', 'results': [], 'error': None}
-            threading.Thread(target=_wifi_scan_bg_vif, daemon=True).start()
-            return jsonify({'ok': True, 'bg': True,
-                            'msg': 'Scanning in background — AP stays up.'})
-        # Fallback for hardware without iw / virtual-interface support:
-        # just return what the driver cache has (may only show own AP)
-        pass
+    if ap_on_wifi and shutil.which('iw'):
+        # Intel iwlwifi supports AP + managed concurrently on the same radio.
+        # Spin up a temporary virtual interface, scan (~8 s), return results directly.
+        # The AP is never interrupted.
+        try:
+            nets = _wifi_scan_via_vif()
+            return jsonify({'ok': True, 'networks': nets})
+        except Exception as e:
+            return jsonify({'ok': False, 'msg': f'Scan failed: {e}'})
 
     # Normal scan (no AP active, or iw unavailable)
     try:
