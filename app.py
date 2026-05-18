@@ -852,6 +852,14 @@ def wifi_connect():
     if _setup_ap_active():
         def _connect_bg():
             _time.sleep(1)  # grace period — lets the HTTP response reach the browser
+            # Turn off setup mode BEFORE stopping the AP so the supervisor
+            # doesn't immediately restart the hotspot when we bring it down
+            try:
+                cfg = load_config()
+                cfg['setup_mode'] = False
+                save_config(cfg)
+            except Exception:
+                pass
             subprocess.run(['nmcli','con','down',   AP_CON], capture_output=True, timeout=10)
             subprocess.run(['nmcli','con','delete', AP_CON], capture_output=True, timeout=10)
             _time.sleep(2)
@@ -871,6 +879,10 @@ def wifi_connect():
                         'msg': f'VideoWall is connecting to "{ssid}". The hotspot will stop shortly.'})
 
     # Synchronous path — not on AP, no connectivity loss expected
+    try:
+        cfg = load_config(); cfg['setup_mode'] = False; save_config(cfg)
+    except Exception:
+        pass
     subprocess.run(['nmcli','con','delete', ssid], capture_output=True, timeout=5)
     cmd = ['nmcli','dev','wifi','connect', ssid, 'ifname', WIFI_IFACE]
     if pw: cmd += ['password', pw]
@@ -878,10 +890,10 @@ def wifi_connect():
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         ok = r.returncode == 0
         if ok:
-            ip = _iface_ip(WIFI_IFACE) or 'unknown'
+            new_ip = _iface_ip(WIFI_IFACE) or 'unknown'
             return jsonify({'ok': True, 'ap_stopped': False,
-                            'msg': f'Connected to "{ssid}". VideoWall IP: {ip}',
-                            'new_ip': ip})
+                            'msg': f'Connected to "{ssid}". VideoWall IP: {new_ip}',
+                            'new_ip': new_ip})
         return jsonify({'ok': False, 'msg': (r.stdout or r.stderr).strip()})
     except subprocess.TimeoutExpired:
         return jsonify({'ok': False, 'msg': 'Connection timed out (30 s)'})
@@ -1054,19 +1066,22 @@ def ssh_disable():
 # ─────────────────────────────────────────────────────────────────────────────
 
 RTSP_MAIN_PATHS = [
-    '/stream1', '/live/main', '/Streaming/Channels/101',
-    '/h264Preview_01_main', '/h265Preview_01_main',
-    '/cam/realmonitor?channel=1&subtype=0', '/h264/ch1/main/av_stream',
+    '/cam/realmonitor?channel=1&subtype=0',          # Dahua main
+    '/Streaming/Channels/101',                        # Hikvision main ch1
+    '/h264Preview_01_main', '/h265Preview_01_main',   # Reolink
+    '/stream1', '/live/main',
+    '/h264/ch1/main/av_stream',
     '/stream', '/live', '/ch01/0', '/videoMain', '/live/ch00_0',
     '/1/h264major', '/mpeg4', '/video.mp4',
 ]
 RTSP_SUB_PATHS = [
-    '/stream2', '/live/sub', '/h264Preview_01_sub',
-    '/cam/realmonitor?channel=1&subtype=1', '/sub', '/stream3',
-    '/Streaming/Channels/102',
+    '/cam/realmonitor?channel=1&subtype=1',           # Dahua sub
+    '/Streaming/Channels/102',                        # Hikvision sub ch1
+    '/h264Preview_01_sub',                            # Reolink sub
+    '/stream2', '/live/sub',
     '/h264/ch1/sub/av_stream',
     '/cam/realmonitor?channel=1&subtype=2',
-    '/1/h264minor', '/ch01/1', '/video2',
+    '/1/h264minor', '/ch01/1', '/video2', '/sub',
 ]
 
 DEFAULT_PROBE_CREDS = [
@@ -1076,6 +1091,137 @@ DEFAULT_PROBE_CREDS = [
     ('admin', ''),
     ('', ''),
 ]
+
+# ── Brand-specific NVR discovery ──────────────────────────────────────────────
+
+import urllib.request as _ureq, urllib.parse as _uparse, hashlib as _hashlib
+import http.cookiejar as _cookiejar
+
+def _url_encode_creds(user, pwd):
+    return _uparse.quote(user, safe=''), _uparse.quote(pwd, safe='')
+
+def _dahua_login(ip, user, pwd, port=80):
+    """Login to Dahua NVR via RPC2. Returns (session_id, opener) or (None, None)."""
+    cj = _cookiejar.CookieJar()
+    opener = _ureq.build_opener(_ureq.HTTPCookieProcessor(cj))
+    base = f'http://{ip}:{port}'
+    try:
+        # Step 1 — get challenge
+        ch_req = _ureq.Request(f'{base}/RPC2_Login',
+            data=json.dumps({"method":"global.login","params":{
+                "userName":user,"password":"","clientType":"Web3.0","loginType":"Direct"},
+                "id":1}).encode(),
+            headers={'Content-Type':'application/json'})
+        ch = json.loads(opener.open(ch_req, timeout=8).read())
+        p = ch.get('params', {})
+        random_val = p.get('random','')
+        realm = p.get('realm','')
+        opaque = p.get('opaque','')
+        # Step 2 — respond with Dahua-specific hash: md5(user:random:md5(password).upper())
+        pwd_hash = _hashlib.md5(pwd.encode()).hexdigest().upper()
+        login_hash = _hashlib.md5(f"{user}:{random_val}:{pwd_hash}".encode()).hexdigest().upper()
+        lo_req = _ureq.Request(f'{base}/RPC2_Login',
+            data=json.dumps({"method":"global.login","params":{
+                "userName":user,"password":login_hash,"clientType":"Web3.0",
+                "random":random_val,"realm":realm,"opaque":opaque,"encryption":"Default"},
+                "id":2}).encode(),
+            headers={'Content-Type':'application/json'})
+        lo = json.loads(opener.open(lo_req, timeout=8).read())
+        if lo.get('result'):
+            return lo.get('session',''), opener
+    except Exception:
+        pass
+    return None, None
+
+def _dahua_get_channels(ip, session, opener, user, pwd, port=80, max_ch=64):
+    """Query Dahua RPC2 for channel count and return list of channel RTSP dicts."""
+    base = f'http://{ip}:{port}'
+    channels = []
+    try:
+        req = _ureq.Request(f'{base}/RPC2',
+            data=json.dumps({"method":"configManager.getConfig",
+                "params":{"name":"ChannelTitle"},"session":session,"id":3}).encode(),
+            headers={'Content-Type':'application/json',
+                     'Cookie':f'DhWebClientSessionID={session}'})
+        data = json.loads(opener.open(req, timeout=8).read())
+        titles = data.get('params',{}).get('table',[])
+        if isinstance(titles, list) and titles:
+            max_ch = min(len(titles), max_ch)
+    except Exception:
+        pass
+
+    u, p = _url_encode_creds(user, pwd)
+    from concurrent.futures import ThreadPoolExecutor
+    def _probe_ch(ch):
+        main = f'rtsp://{u}:{p}@{ip}:554/cam/realmonitor?channel={ch}&subtype=0'
+        sub  = f'rtsp://{u}:{p}@{ip}:554/cam/realmonitor?channel={ch}&subtype=1'
+        info = _probe_rtsp_url(main, timeout=4)
+        return ch, main, sub, info
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(_probe_ch, range(1, max_ch + 1)))
+
+    for ch, main, sub, info in results:
+        if info:
+            channels.append({'channel': ch, 'main_url': main, 'sub_url': sub,
+                              'codec': info['codec'], 'w': info['w'], 'h': info['h']})
+    return channels
+
+def _hikvision_get_channels(ip, user, pwd, port=80):
+    """Query Hikvision ISAPI for channel list; return list of channel RTSP dicts."""
+    pm = _ureq.HTTPPasswordMgrWithDefaultRealm()
+    pm.add_password(None, f'http://{ip}:{port}/', user, pwd)
+    opener = _ureq.build_opener(_ureq.HTTPDigestAuthHandler(pm),
+                                _ureq.HTTPBasicAuthHandler(pm))
+    try:
+        resp = opener.open(f'http://{ip}:{port}/ISAPI/Streaming/channels', timeout=8)
+        body = resp.read().decode(errors='replace')
+    except Exception:
+        return None
+
+    channels = []
+    u, p = _url_encode_creds(user, pwd)
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Parse channel IDs from XML  e.g. <id>101</id>
+    ch_ids = [int(m) for m in re.findall(r'<id>(\d+)</id>', body) if int(m) % 100 == 1]
+    if not ch_ids:
+        return None
+
+    def _probe_ch(ch_id):
+        ch_num = ch_id // 100
+        main = f'rtsp://{u}:{p}@{ip}:554/Streaming/Channels/{ch_id}'
+        sub  = f'rtsp://{u}:{p}@{ip}:554/Streaming/Channels/{ch_id + 1}'
+        info = _probe_rtsp_url(main, timeout=4)
+        return ch_num, main, sub, info
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(_probe_ch, ch_ids))
+
+    for ch_num, main, sub, info in results:
+        if info:
+            channels.append({'channel': ch_num, 'main_url': main, 'sub_url': sub,
+                              'codec': info['codec'], 'w': info['w'], 'h': info['h']})
+    return channels or None
+
+def _detect_brand(ip):
+    """Detect NVR brand from HTTP responses. Returns 'dahua','hikvision','reolink','generic'."""
+    checks = [
+        (f'http://{ip}/ISAPI/System/deviceInfo', 'hikvision'),
+        (f'http://{ip}/cgi-bin/magicBox.cgi?action=getSystemInfo', 'dahua'),
+        (f'http://{ip}/api.cgi?cmd=GetChannelStatus', 'reolink'),
+    ]
+    for url, brand in checks:
+        try:
+            with _ureq.urlopen(_ureq.Request(url, headers={'User-Agent':'VideoWall/1.0'}), timeout=3) as r:
+                if r.status in (200, 401):
+                    return brand
+        except Exception:
+            pass
+    # Port 37777 is Dahua SDK
+    if _tcp_reachable(ip, port=37777, timeout=2) is True:
+        return 'dahua'
+    return 'generic'
 
 _disc = {'status': 'idle', 'results': []}
 _disc_lock = threading.Lock()
@@ -1307,8 +1453,45 @@ def discovery_probe():
     pwd = request.form.get('password', '')
     if not ip:
         return jsonify({'ok': False, 'error': 'IP required'})
-    if _tcp_reachable(ip, port=554, timeout=3) is False:
-        return jsonify({'ok': False, 'error': f'{ip} is not reachable — check the IP address and that the camera is on the same network'})
+
+    # Quick reachability: if both 554 and 80 time out, device is unreachable
+    r554 = _tcp_reachable(ip, port=554, timeout=3)
+    r80  = _tcp_reachable(ip, port=80,  timeout=2)
+    if r554 is False and r80 is False:
+        return jsonify({'ok': False, 'error': f'{ip} is not reachable — check the IP and that the device is powered on'})
+
+    # ── 1. Dahua NVR (HTTP API on port 80/37777 + RTSP on 554) ───────────────
+    brand = _detect_brand(ip)
+    if brand == 'dahua' and usr:
+        session, opener = _dahua_login(ip, usr, pwd)
+        if session:
+            channels = _dahua_get_channels(ip, session, opener, usr, pwd)
+            if channels:
+                return jsonify({'ok': True, 'nvr': True, 'nvr_type': 'dahua',
+                                'channels': channels, 'auto_user': usr, 'auto_pass': pwd})
+        else:
+            # Login failed — give a clear message instead of silently falling through
+            return jsonify({'ok': False, 'error':
+                'Dahua login failed — check username/password. '
+                'Also verify CGI access is enabled under: Setup → System → Security → System Service'})
+
+    # ── 2. Hikvision NVR (ISAPI on port 80) ──────────────────────────────────
+    if brand == 'hikvision' and usr:
+        channels = _hikvision_get_channels(ip, usr, pwd)
+        if channels:
+            return jsonify({'ok': True, 'nvr': True, 'nvr_type': 'hikvision',
+                            'channels': channels, 'auto_user': usr, 'auto_pass': pwd})
+        if r80 is True:
+            return jsonify({'ok': False, 'error':
+                'Hikvision auth failed — check username/password. '
+                'Also enable RTSP in: Configuration → Network → Advanced → Integration Protocol'})
+
+    # ── 3. Generic / Reolink — RTSP probe with parallel path testing ─────────
+    if r554 is False:
+        return jsonify({'ok': False, 'error':
+            f'Port 554 (RTSP) is not open on {ip}. '
+            f'Detected brand: {brand}. Check camera RTSP settings.'})
+
     main_url, info = _probe_rtsp(ip, usr, pwd, RTSP_MAIN_PATHS)
     auto_creds = None
     if not main_url:
@@ -1320,17 +1503,17 @@ def discovery_probe():
                 usr, pwd, auto_creds = au, ap, f'{au}/{ap}' if au else ap
                 break
     if not main_url:
-        return jsonify({'ok': False, 'error': 'Cannot connect — check credentials or camera RTSP settings'})
+        return jsonify({'ok': False, 'error':
+            'Cannot connect via RTSP — check credentials and that RTSP is enabled on the camera'})
+
     sub_url, _ = _probe_rtsp(ip, usr, pwd, RTSP_SUB_PATHS, timeout=5)
     channels = _probe_nvr_channels(usr, pwd, main_url, sub_url or '')
     if channels:
-        return jsonify({
-            'ok': True, 'nvr': True,
-            'nvr_type': _detect_nvr_brand(ip),
-            'channels': channels,
-            'auto_user': usr, 'auto_pass': pwd,
-            'auto_creds': auto_creds,
-        })
+        return jsonify({'ok': True, 'nvr': True, 'nvr_type': brand,
+                        'channels': channels, 'auto_user': usr, 'auto_pass': pwd,
+                        'auto_creds': auto_creds})
+
+    # Single camera — take a snapshot
     snap_name = f'disc_{ip.replace(".", "_")}.jpg'
     snap_path = f'{SNAP_DIR}/{snap_name}'
     snap_url  = None
@@ -1343,16 +1526,9 @@ def discovery_probe():
             snap_url = f'/static/snapshots/{snap_name}'
     except Exception:
         pass
-    return jsonify({
-        'ok':        True,
-        'main_url':  main_url,
-        'sub_url':   sub_url or '',
-        'snapshot':  snap_url,
-        'codec':     info['codec'].upper(),
-        'width':     info['w'],
-        'height':    info['h'],
-        'auto_creds': auto_creds,
-    })
+    return jsonify({'ok': True, 'main_url': main_url, 'sub_url': sub_url or '',
+                    'snapshot': snap_url, 'codec': info['codec'].upper(),
+                    'width': info['w'], 'height': info['h'], 'auto_creds': auto_creds})
 
 @app.route('/api/discovery/add', methods=['POST'])
 @login_required
