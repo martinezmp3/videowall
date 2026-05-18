@@ -595,6 +595,7 @@ footer a:hover{color:#8b949e}
     </div><!-- /#network -->
 
     <div class="tab-pane fade" id="discovery">
+      <!-- Auto-Discovery -->
       <div class="card mb-3">
         <div class="card-header d-flex justify-content-between align-items-center">
           Camera Auto-Discovery
@@ -610,10 +611,30 @@ footer a:hover{color:#8b949e}
         </div>
         <div class="card-body">
           <p class="text-muted" style="font-size:.82rem" id="scanStatus">
-            Click <strong>Scan Network</strong> to search your LAN for IP cameras on port 554.
+            Click <strong>Scan Network</strong> to search your LAN for IP cameras and NVRs on port 554.
             Cameras already in your config are excluded.
           </p>
           <div id="scanResults"></div>
+        </div>
+      </div>
+      <!-- UniFi Protect NVR -->
+      <div class="card mb-3">
+        <div class="card-header">UniFi Protect NVR</div>
+        <div class="card-body">
+          <p class="text-muted small mb-3">Enter your UniFi Protect NVR (CloudKey, Dream Machine, etc.) to import all cameras.</p>
+          <div class="row g-2 align-items-end mb-2">
+            <div class="col-md-3"><label>NVR IP</label><input id="unifi-ip" class="form-control form-control-sm" placeholder="192.168.1.1"></div>
+            <div class="col-md-3"><label>Username</label><input id="unifi-usr" class="form-control form-control-sm" value="admin" placeholder="admin"></div>
+            <div class="col-md-3"><label>Password</label><input id="unifi-pw" type="password" class="form-control form-control-sm" placeholder="password"></div>
+            <div class="col-auto">
+              <button class="btn btn-outline-primary btn-sm" id="unifiBtn" onclick="scanUnifi()">
+                <span id="unifi-spinner" class="spinner-border spinner-border-sm me-1 d-none"></span>
+                Connect
+              </button>
+            </div>
+          </div>
+          <div id="unifi-msg" class="mt-2"></div>
+          <div id="unifi-results"></div>
         </div>
       </div>
     </div><!-- /#discovery -->
@@ -631,7 +652,7 @@ function startScan() {
   document.getElementById('scanResults').innerHTML = '';
   document.getElementById('scanStatus').innerHTML =
     '<span class="spinner-border spinner-border-sm text-primary me-2"></span>' +
-    'Scanning your network for cameras… this takes 20–60 seconds.';
+    'Scanning your network for cameras and NVRs… this takes 20–60 seconds.';
 
   const subnet = document.getElementById('subnetInput').value.trim();
   const sfd = new FormData();
@@ -648,23 +669,25 @@ function pollScan() {
         const n = (d.results||[]).length;
         document.getElementById('scanStatus').innerHTML =
           '<span class="spinner-border spinner-border-sm text-primary me-2"></span>' +
-          'Found ' + n + ' camera(s) — testing default credentials…';
-        if (d.results && d.results.length) renderResults(d.results);
+          'Found ' + n + ' device(s) — testing credentials…';
+        if (d.results && d.results.length) mergeResults(d.results);
       } else if (d.status === 'done') {
         clearInterval(scanPoll);
         document.getElementById('scanBtn').disabled = false;
         document.getElementById('scanBtn').textContent = 'Scan Again';
         const auto = (d.results||[]).filter(c => c.state === 'auto').length;
+        const nvrs = (d.results||[]).filter(c => c.state === 'nvr').length;
         const pend = (d.results||[]).filter(c => c.state === 'pending').length;
         if (!d.results || d.results.length === 0) {
           document.getElementById('scanStatus').innerHTML =
             '✅ Scan complete — no new cameras found on ' + (d.subnet||'your network') + '.';
         } else {
-          let msg = '✅ Found <strong>' + d.results.length + '</strong> camera(s)';
-          if (auto) msg += ' — <strong>' + auto + '</strong> connected automatically';
+          let msg = '✅ Found <strong>' + d.results.length + '</strong> device(s)';
+          if (auto) msg += ', <strong>' + auto + '</strong> camera(s) connected automatically';
+          if (nvrs) msg += ', <strong>' + nvrs + '</strong> NVR(s)';
           if (pend) msg += ', <strong>' + pend + '</strong> need credentials';
           document.getElementById('scanStatus').innerHTML = msg + '.';
-          renderResults(d.results);
+          mergeResults(d.results);
         }
       } else if (d.status === 'error') {
         clearInterval(scanPoll);
@@ -676,77 +699,128 @@ function pollScan() {
     });
 }
 
-function renderResults(cameras) {
+// Smart merge: never replace a card the user is actively interacting with
+function mergeResults(cameras) {
   const box = document.getElementById('scanResults');
-  box.innerHTML = '';
   cameras.forEach(cam => {
-    const key  = cam.ip.replace(/\./g,'_');
-    const card = document.createElement('div');
-    card.className = 'card mb-3';
-    card.id = 'cam-card-' + key;
-    if (cam.state === 'auto') {
-      const subBadge = cam.sub_url
-        ? '<span class="badge bg-success ms-2">sub-stream found</span>'
-        : '<span class="badge bg-secondary ms-2">main only</span>';
-      const credBadge = cam.auto_pass
-        ? `<span class="badge bg-warning text-dark ms-1">auto: ${cam.auto_user}/${cam.auto_pass}</span>`
-        : `<span class="badge bg-warning text-dark ms-1">auto: no password</span>`;
-      card.innerHTML = `
-        <div class="card-body">
-          <div class="d-flex align-items-center gap-3 flex-wrap">
-            <div class="fw-bold" style="min-width:130px;font-size:.9rem">
-              📷 ${cam.ip}
-            </div>
-            <div>
-              <span class="badge bg-success">Connected</span>
-              ${subBadge}${credBadge}
-              <span class="text-muted ms-2" style="font-size:.8rem">${cam.codec} ${cam.width}×${cam.height}</span>
-            </div>
+    const key      = cam.ip.replace(/\./g,'_');
+    const existing = document.getElementById('cam-card-' + key);
+    if (existing) {
+      // Never replace a card while the user has focus inside it
+      if (existing.contains(document.activeElement)) return;
+      // Don't re-render if state hasn't changed
+      if (existing.dataset.state === cam.state) return;
+    }
+    const card = buildCameraCard(cam);
+    if (existing) box.replaceChild(card, existing);
+    else box.appendChild(card);
+  });
+}
+
+function buildCameraCard(cam) {
+  const key  = cam.ip.replace(/\./g,'_');
+  const card = document.createElement('div');
+  card.className = 'card mb-3';
+  card.id = 'cam-card-' + key;
+  card.dataset.state = cam.state;
+
+  if (cam.state === 'nvr') {
+    const brand = (cam.nvr_type||'NVR').toUpperCase();
+    const cred  = cam.auto_pass
+      ? `<span class="badge bg-warning text-dark ms-1">auto: ${cam.auto_user}/${cam.auto_pass}</span>`
+      : `<span class="badge bg-warning text-dark ms-1">auto: no password</span>`;
+    const rows = (cam.channels||[]).map(ch => `
+      <tr>
+        <td class="text-muted ps-2" style="width:50px">Ch ${ch.channel}</td>
+        <td><input class="form-control form-control-sm" id="nvrname-${key}-${ch.channel}"
+             value="${cam.ip} Ch${ch.channel}"></td>
+        <td class="text-end pe-2">
+          <button class="btn btn-outline-success btn-sm"
+            onclick="addNvrChannel('${cam.ip}',${ch.channel},'${ch.main_url}','${ch.sub_url||''}')">
+            Add
+          </button>
+        </td>
+      </tr>`).join('');
+    card.innerHTML = `
+      <div class="card-body">
+        <div class="d-flex align-items-center gap-2 flex-wrap mb-2">
+          <span class="fw-bold" style="font-size:.9rem">📹 ${cam.ip}</span>
+          <span class="badge bg-info text-dark">${brand} NVR</span>
+          <span class="badge bg-success">${(cam.channels||[]).length} channels</span>
+          ${cred}
+        </div>
+        <table class="table table-sm mb-2" style="font-size:.82rem">
+          <tbody>${rows}</tbody>
+        </table>
+        <button class="btn btn-success btn-sm" id="addAllBtn-${key}"
+                onclick="addAllNvrChannels('${cam.ip}')">
+          Add All Channels
+        </button>
+        <div id="nvr-msg-${key}" class="mt-2"></div>
+      </div>`;
+    card._nvrData = cam;
+    // Store channel data on the card for addAllNvrChannels
+    card.dataset.nvrChannels = JSON.stringify(cam.channels||[]);
+  } else if (cam.state === 'auto') {
+    const subBadge = cam.sub_url
+      ? '<span class="badge bg-success ms-2">sub-stream found</span>'
+      : '<span class="badge bg-secondary ms-2">main only</span>';
+    const credBadge = cam.auto_pass !== undefined
+      ? (cam.auto_pass
+          ? `<span class="badge bg-warning text-dark ms-1">auto: ${cam.auto_user}/${cam.auto_pass}</span>`
+          : `<span class="badge bg-warning text-dark ms-1">auto: no password</span>`)
+      : '';
+    card.innerHTML = `
+      <div class="card-body">
+        <div class="d-flex align-items-center gap-3 flex-wrap">
+          <div class="fw-bold" style="min-width:130px;font-size:.9rem">📷 ${cam.ip}</div>
+          <div>
+            <span class="badge bg-success">Connected</span>
+            ${subBadge}${credBadge}
+            <span class="text-muted ms-2" style="font-size:.8rem">${cam.codec} ${cam.width}×${cam.height}</span>
           </div>
-          <div class="d-flex align-items-center gap-3 mt-3 flex-wrap">
-            <div style="flex:1;min-width:200px">
-              <label style="font-size:.82rem">Camera Name</label>
-              <input class="form-control form-control-sm mb-2" id="name-${key}"
-                     value="camera-${cam.ip}" placeholder="camera-${cam.ip}">
-              <button class="btn btn-success btn-sm w-100" id="addBtn-${key}"
-                      onclick="addCamera('${cam.ip}','${cam.main_url}','${cam.sub_url}')">
-                Add Camera
-              </button>
-            </div>
+        </div>
+        <div class="d-flex align-items-center gap-3 mt-3 flex-wrap">
+          <div style="flex:1;min-width:200px">
+            <label style="font-size:.82rem">Camera Name</label>
+            <input class="form-control form-control-sm mb-2" id="name-${key}"
+                   value="camera-${cam.ip}" placeholder="camera-${cam.ip}">
+            <button class="btn btn-success btn-sm w-100" id="addBtn-${key}"
+                    onclick="addCamera('${cam.ip}','${cam.main_url}','${cam.sub_url}')">
+              Add Camera
+            </button>
           </div>
-        </div>`;
-    } else {
-      card.innerHTML = `
-        <div class="card-body">
-          <div class="d-flex align-items-center gap-3 flex-wrap">
-            <div class="fw-bold" style="min-width:130px;font-size:.9rem">
-              📷 ${cam.ip}
-            </div>
-            <div style="flex:1;min-width:220px">
-              <div class="text-muted mb-1" style="font-size:.8rem">Default passwords didn't work — enter credentials:</div>
-              <div class="row g-2 align-items-end">
-                <div class="col">
-                  <label>Username</label>
-                  <input class="form-control form-control-sm" id="usr-${key}" value="admin" placeholder="admin">
-                </div>
-                <div class="col">
-                  <label>Password</label>
-                  <input class="form-control form-control-sm" type="password"
-                         id="pwd-${key}" placeholder="password"
-                         onkeydown="if(event.key==='Enter')testCamera('${cam.ip}')">
-                </div>
-                <div class="col-auto">
-                  <button class="btn btn-outline-primary btn-sm" id="testBtn-${key}"
-                          onclick="testCamera('${cam.ip}')">Test</button>
-                </div>
+        </div>
+      </div>`;
+  } else {
+    card.innerHTML = `
+      <div class="card-body">
+        <div class="d-flex align-items-center gap-3 flex-wrap">
+          <div class="fw-bold" style="min-width:130px;font-size:.9rem">📷 ${cam.ip}</div>
+          <div style="flex:1;min-width:220px">
+            <div class="text-muted mb-1" style="font-size:.8rem">Default passwords didn't work — enter credentials:</div>
+            <div class="row g-2 align-items-end">
+              <div class="col">
+                <label>Username</label>
+                <input class="form-control form-control-sm" id="usr-${key}" value="admin" placeholder="admin">
+              </div>
+              <div class="col">
+                <label>Password</label>
+                <input class="form-control form-control-sm" type="password"
+                       id="pwd-${key}" placeholder="password"
+                       onkeydown="if(event.key==='Enter')testCamera('${cam.ip}')">
+              </div>
+              <div class="col-auto">
+                <button class="btn btn-outline-primary btn-sm" id="testBtn-${key}"
+                        onclick="testCamera('${cam.ip}')">Test</button>
               </div>
             </div>
           </div>
-          <div id="result-${key}" class="mt-3"></div>
-        </div>`;
-    }
-    box.appendChild(card);
-  });
+        </div>
+        <div id="result-${key}" class="mt-3"></div>
+      </div>`;
+  }
+  return card;
 }
 
 function testCamera(ip) {
@@ -771,6 +845,15 @@ function testCamera(ip) {
       if (!d.ok) {
         res.innerHTML = `<div class="alert alert-danger py-2 mb-0" style="font-size:.82rem">
           ❌ ${d.error}</div>`;
+        return;
+      }
+      // NVR detected — replace this card with an NVR card
+      if (d.nvr) {
+        const existing = document.getElementById('cam-card-' + key);
+        const nvrCam = { ip, state: 'nvr', nvr_type: d.nvr_type,
+                         channels: d.channels, auto_user: d.auto_user, auto_pass: d.auto_pass };
+        const newCard = buildCameraCard(nvrCam);
+        if (existing) existing.parentNode.replaceChild(newCard, existing);
         return;
       }
       const snap = d.snapshot
@@ -806,6 +889,114 @@ function testCamera(ip) {
       btn.textContent = 'Test';
       res.innerHTML = '<div class="alert alert-danger py-2 mb-0">Connection error</div>';
     });
+}
+
+function addNvrChannel(ip, channel, mainUrl, subUrl) {
+  const key     = ip.replace(/\./g,'_');
+  const nameEl  = document.getElementById(`nvrname-${key}-${channel}`);
+  const name    = nameEl ? nameEl.value.trim() || `${ip} Ch${channel}` : `${ip} Ch${channel}`;
+  const msgEl   = document.getElementById('nvr-msg-' + key);
+  const fd = new FormData();
+  fd.append('ip', ip);
+  fd.append('channels', JSON.stringify([{channel, main_url: mainUrl, sub_url: subUrl, name}]));
+  fetch('/api/discovery/add_nvr', {method:'POST', body: fd}).then(r => r.json()).then(d => {
+    if (msgEl) msgEl.innerHTML = d.ok
+      ? `<span class="text-success small">✅ Added: ${d.added.join(', ')}</span>`
+      : `<span class="text-danger small">❌ ${d.error}</span>`;
+  });
+}
+
+function addAllNvrChannels(ip) {
+  const key  = ip.replace(/\./g,'_');
+  const card = document.getElementById('cam-card-' + key);
+  const msgEl = document.getElementById('nvr-msg-' + key);
+  const btn  = document.getElementById('addAllBtn-' + key);
+  if (!card) return;
+  const channels = JSON.parse(card.dataset.nvrChannels || '[]').map(ch => {
+    const nameEl = document.getElementById(`nvrname-${key}-${ch.channel}`);
+    return { ...ch, name: nameEl ? nameEl.value.trim() || `${ip} Ch${ch.channel}` : `${ip} Ch${ch.channel}` };
+  });
+  btn.disabled = true;
+  btn.textContent = 'Adding…';
+  const fd = new FormData();
+  fd.append('ip', ip);
+  fd.append('channels', JSON.stringify(channels));
+  fetch('/api/discovery/add_nvr', {method:'POST', body: fd}).then(r => r.json()).then(d => {
+    btn.disabled = false;
+    btn.textContent = 'Add All Channels';
+    if (msgEl) msgEl.innerHTML = d.ok
+      ? `<span class="text-success small">✅ Added ${d.added.length} channel(s): ${d.added.join(', ')}</span>`
+      : `<span class="text-danger small">❌ ${d.error}</span>`;
+  });
+}
+
+function scanUnifi() {
+  const ip  = document.getElementById('unifi-ip').value.trim();
+  const usr = document.getElementById('unifi-usr').value.trim();
+  const pw  = document.getElementById('unifi-pw').value;
+  const btn = document.getElementById('unifiBtn');
+  const sp  = document.getElementById('unifi-spinner');
+  const msg = document.getElementById('unifi-msg');
+  const res = document.getElementById('unifi-results');
+  if (!ip || !usr) { msg.innerHTML = '<span class="text-danger small">IP and username required</span>'; return; }
+  btn.disabled = true; sp.classList.remove('d-none');
+  msg.innerHTML = ''; res.innerHTML = '';
+  const fd = new FormData();
+  fd.append('ip', ip); fd.append('username', usr); fd.append('password', pw);
+  fetch('/api/discovery/unifi', {method:'POST', body: fd}).then(r => r.json()).then(d => {
+    btn.disabled = false; sp.classList.add('d-none');
+    if (!d.ok) { msg.innerHTML = `<span class="text-danger small">❌ ${d.error}</span>`; return; }
+    if (!d.cameras.length) { msg.innerHTML = '<span class="text-muted small">No cameras found on this NVR.</span>'; return; }
+    msg.innerHTML = `<span class="text-success small">✅ Found ${d.cameras.length} camera(s)</span>`;
+    const rows = d.cameras.map((cam, i) => {
+      const st = cam.online ? '<span class="badge bg-success">Online</span>' : '<span class="badge bg-secondary">Offline</span>';
+      const rtspInfo = cam.rtsp ? `<small class="text-muted">${cam.rtsp}</small>` : '<small class="text-warning">RTSP disabled — enable in Protect settings</small>';
+      return `<tr>
+        <td class="ps-2">${st}</td>
+        <td><input class="form-control form-control-sm" id="unifi-name-${i}" value="${cam.name}"></td>
+        <td>${rtspInfo}</td>
+        <td class="text-end pe-2">
+          ${cam.rtsp ? `<button class="btn btn-outline-success btn-sm" onclick="addUnifiCam(${i},'${d.nvr_ip}','${cam.id}','${cam.rtsp}')">Add</button>` : ''}
+        </td>
+      </tr>`;
+    }).join('');
+    res.innerHTML = `
+      <table class="table table-sm mt-2" style="font-size:.82rem">
+        <thead><tr><th>State</th><th>Name</th><th>RTSP</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      <button class="btn btn-success btn-sm" onclick="addAllUnifi('${d.nvr_ip}',${JSON.stringify(d.cameras).replace(/'/g,"&#39;")})">
+        Add All Online Cameras
+      </button>`;
+    res._unifiData = d;
+  }).catch(() => { btn.disabled = false; sp.classList.add('d-none'); msg.innerHTML = '<span class="text-danger small">Connection failed</span>'; });
+}
+
+function addUnifiCam(idx, nvrIp, camId, rtsp) {
+  const nameEl = document.getElementById('unifi-name-' + idx);
+  const name = nameEl ? nameEl.value.trim() : 'UniFi Camera';
+  const fd = new FormData();
+  fd.append('nvr_ip', nvrIp);
+  fd.append('cameras', JSON.stringify([{id: camId, name, rtsp}]));
+  fetch('/api/discovery/add_unifi', {method:'POST', body: fd}).then(r=>r.json()).then(d=>{
+    if (d.ok) { document.getElementById('unifi-msg').innerHTML = `<span class="text-success small">✅ Added: ${d.added.join(', ')}</span>`; }
+    else { document.getElementById('unifi-msg').innerHTML = `<span class="text-danger small">❌ ${d.error}</span>`; }
+  });
+}
+
+function addAllUnifi(nvrIp, cameras) {
+  const online = cameras.filter(c => c.online && c.rtsp).map((cam, i) => {
+    const nameEl = document.getElementById('unifi-name-' + cameras.indexOf(cam));
+    return {id: cam.id, name: nameEl ? nameEl.value : cam.name, rtsp: cam.rtsp};
+  });
+  const fd = new FormData();
+  fd.append('nvr_ip', nvrIp);
+  fd.append('cameras', JSON.stringify(online));
+  fetch('/api/discovery/add_unifi', {method:'POST', body: fd}).then(r=>r.json()).then(d=>{
+    document.getElementById('unifi-msg').innerHTML = d.ok
+      ? `<span class="text-success small">✅ Added ${d.added.length} camera(s)</span>`
+      : `<span class="text-danger small">❌ ${d.error}</span>`;
+  });
 }
 
 // ── SSH Management ────────────────────────────────────────────────────────────

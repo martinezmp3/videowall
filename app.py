@@ -998,12 +998,97 @@ def _probe_rtsp(ip, username, password, paths, timeout=7):
             pass
     return None, None
 
+def _probe_rtsp_url(url, timeout=4):
+    """Probe a full RTSP URL directly. Returns info dict or None."""
+    try:
+        r = subprocess.run(
+            ['ffprobe', '-v', 'quiet', '-rtsp_transport', 'tcp',
+             '-show_entries', 'stream=codec_name,width,height',
+             '-select_streams', 'v:0', '-of', 'csv=p=0', url],
+            capture_output=True, timeout=timeout)
+        if r.returncode == 0 and r.stdout.strip():
+            parts = r.stdout.decode().strip().split(',')
+            if len(parts) >= 3:
+                return {'codec': parts[0].upper(), 'w': int(parts[1]), 'h': int(parts[2])}
+    except Exception:
+        pass
+    return None
+
+def _build_channel_url(base_url, channel):
+    """Given a channel-1 RTSP URL, return the equivalent URL for another channel number."""
+    if not base_url:
+        return None
+    # Reolink: /h264Preview_01_main or /h265Preview_01_sub
+    m = re.search(r'/(h26[45]Preview_)(\d{2})_(main|sub)', base_url)
+    if m:
+        return base_url[:m.start()] + f'/{m.group(1)}{channel:02d}_{m.group(3)}' + base_url[m.end():]
+    # Dahua: channel=1& or channel=1 at end of string
+    if re.search(r'channel=1(&|$)', base_url):
+        return re.sub(r'(?<=channel=)1(?=&|$)', str(channel), base_url)
+    # Hikvision: /Streaming/Channels/101 (stream_type in ones digit: 1=main, 2=sub)
+    m = re.search(r'/Streaming/Channels/(\d)0(\d)', base_url)
+    if m:
+        return re.sub(r'/Streaming/Channels/\d0\d',
+                      f'/Streaming/Channels/{channel}0{m.group(2)}', base_url)
+    return None
+
+def _detect_nvr_brand(ip):
+    """Quick HTTP check to identify NVR brand."""
+    import urllib.request, urllib.error
+    checks = [
+        (f'http://{ip}/api.cgi?cmd=GetChannelStatus', 'reolink'),
+        (f'http://{ip}/cgi-bin/magicBox.cgi?action=getSystemInfo', 'dahua'),
+    ]
+    for url, brand in checks:
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'VideoWall/1.0'})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if resp.status == 200:
+                    return brand
+        except Exception:
+            pass
+    return 'generic'
+
+def _probe_nvr_channels(usr, pwd, main_url, sub_url):
+    """
+    If the device has multiple RTSP channels, return a list of all channel dicts.
+    Returns None if it's a single-stream camera.
+    """
+    ch2_main = _build_channel_url(main_url, 2)
+    if not ch2_main:
+        return None  # URL pattern not recognized as multi-channel NVR
+    info2 = _probe_rtsp_url(ch2_main, timeout=3)
+    if not info2:
+        return None  # Channel 2 doesn't exist — single camera
+    channels = [
+        {'channel': 1, 'main_url': main_url, 'sub_url': sub_url or ''},
+        {'channel': 2, 'main_url': ch2_main,
+         'sub_url': _build_channel_url(sub_url, 2) or '' if sub_url else ''},
+    ]
+    for ch in range(3, 17):
+        ch_main = _build_channel_url(main_url, ch)
+        if not ch_main:
+            break
+        if not _probe_rtsp_url(ch_main, timeout=3):
+            break
+        channels.append({'channel': ch, 'main_url': ch_main,
+                         'sub_url': _build_channel_url(sub_url, ch) or '' if sub_url else ''})
+    return channels
+
 def _auto_probe(ip):
     """Try default credentials on a camera IP; return enriched result dict."""
     for usr, pwd in DEFAULT_PROBE_CREDS:
         main_url, info = _probe_rtsp(ip, usr, pwd, RTSP_MAIN_PATHS, timeout=5)
         if main_url and info:
             sub_url, _ = _probe_rtsp(ip, usr, pwd, RTSP_SUB_PATHS, timeout=4)
+            channels = _probe_nvr_channels(usr, pwd, main_url, sub_url or '')
+            if channels:
+                return {
+                    'ip': ip, 'state': 'nvr',
+                    'nvr_type': _detect_nvr_brand(ip),
+                    'channels': channels,
+                    'auto_user': usr, 'auto_pass': pwd,
+                }
             return {
                 'ip': ip, 'state': 'auto',
                 'main_url': main_url, 'sub_url': sub_url or '',
@@ -1078,6 +1163,15 @@ def discovery_probe():
     if not main_url:
         return jsonify({'ok': False, 'error': 'Cannot connect — check credentials or camera RTSP settings'})
     sub_url, _ = _probe_rtsp(ip, usr, pwd, RTSP_SUB_PATHS, timeout=5)
+    channels = _probe_nvr_channels(usr, pwd, main_url, sub_url or '')
+    if channels:
+        return jsonify({
+            'ok': True, 'nvr': True,
+            'nvr_type': _detect_nvr_brand(ip),
+            'channels': channels,
+            'auto_user': usr, 'auto_pass': pwd,
+            'auto_creds': auto_creds,
+        })
     snap_name = f'disc_{ip.replace(".", "_")}.jpg'
     snap_path = f'{SNAP_DIR}/{snap_name}'
     snap_url  = None
@@ -1127,6 +1221,123 @@ def discovery_add():
     save_config(cfg)
     reload_display()
     return jsonify({'ok': True, 'cam_id': cam['id'], 'name': name})
+
+@app.route('/api/discovery/add_nvr', methods=['POST'])
+@login_required
+def discovery_add_nvr():
+    """Add one or all channels from a discovered NVR."""
+    import json as _json
+    ip       = request.form.get('ip', '').strip()
+    channels = _json.loads(request.form.get('channels', '[]'))
+    if not ip or not channels:
+        return jsonify({'ok': False, 'error': 'Missing data'})
+    cfg = load_config()
+    known = _known_ips()
+    added = []
+    for ch in channels:
+        ch_num   = ch.get('channel', 1)
+        main_url = ch.get('main_url', '')
+        sub_url  = ch.get('sub_url', '')
+        name     = ch.get('name', '').strip() or f'{ip} Ch{ch_num}'
+        if not main_url:
+            continue
+        cam_id = f'cam_{ip.replace(".", "_")}_ch{ch_num}'
+        if any(c.get('id') == cam_id for c in cfg.get('cameras', [])):
+            continue
+        cam = {'id': cam_id, 'name': name, 'url': main_url,
+               'use_substream': False, 'fill_mode': 'stretch'}
+        if sub_url:
+            cam['substream'] = sub_url
+        cfg.setdefault('cameras', []).append(cam)
+        added.append(name)
+    if added:
+        save_config(cfg)
+        reload_display()
+    return jsonify({'ok': True, 'added': added})
+
+@app.route('/api/discovery/unifi', methods=['POST'])
+@login_required
+def discovery_unifi():
+    """Query a UniFi Protect NVR and return its camera list with RTSP URLs."""
+    import json as _json, ssl, urllib.request, urllib.error, urllib.parse, http.cookiejar
+    ip  = request.form.get('ip', '').strip()
+    usr = request.form.get('username', '').strip()
+    pwd = request.form.get('password', '')
+    if not ip or not usr:
+        return jsonify({'ok': False, 'error': 'IP and username required'})
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ctx),
+        urllib.request.HTTPCookieProcessor(jar))
+    try:
+        login_data = _json.dumps({'username': usr, 'password': pwd, 'rememberMe': False}).encode()
+        req = urllib.request.Request(
+            f'https://{ip}/api/auth/login',
+            data=login_data,
+            headers={'Content-Type': 'application/json', 'User-Agent': 'VideoWall/1.0'})
+        with opener.open(req, timeout=10) as resp:
+            if resp.status not in (200, 204):
+                return jsonify({'ok': False, 'error': f'Login failed ({resp.status})'})
+        token = next((c.value for c in jar if c.name in ('TOKEN', 'unifises')), None)
+        headers = {'User-Agent': 'VideoWall/1.0'}
+        if token:
+            headers['Cookie'] = f'TOKEN={token}'
+        cam_req = urllib.request.Request(
+            f'https://{ip}/proxy/protect/api/cameras', headers=headers)
+        with opener.open(cam_req, timeout=10) as resp:
+            cams_raw = _json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        return jsonify({'ok': False, 'error': f'HTTP {e.code}: {e.reason}'})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)})
+    cameras = []
+    for cam in cams_raw:
+        state = cam.get('state', '')
+        rtsp_url = None
+        for ch in cam.get('channels', []):
+            if ch.get('isRtspEnabled') and ch.get('rtspAlias'):
+                rtsp_url = f'rtsp://{ip}:7447/{ch["rtspAlias"]}'
+                break
+        cameras.append({
+            'id':      cam.get('id', ''),
+            'name':    cam.get('name', 'UniFi Camera'),
+            'state':   state,
+            'rtsp':    rtsp_url,
+            'online':  state == 'CONNECTED',
+        })
+    return jsonify({'ok': True, 'cameras': cameras, 'nvr_ip': ip})
+
+@app.route('/api/discovery/add_unifi', methods=['POST'])
+@login_required
+def discovery_add_unifi():
+    """Add selected UniFi Protect cameras to config."""
+    import json as _json
+    cameras = _json.loads(request.form.get('cameras', '[]'))
+    nvr_ip  = request.form.get('nvr_ip', '').strip()
+    if not cameras:
+        return jsonify({'ok': False, 'error': 'No cameras provided'})
+    cfg = load_config()
+    added = []
+    for cam in cameras:
+        rtsp = cam.get('rtsp', '')
+        name = cam.get('name', 'UniFi Camera').strip()
+        cam_id = 'unifi_' + cam.get('id', name.replace(' ', '_'))[:24]
+        if not rtsp:
+            continue
+        if any(c.get('id') == cam_id for c in cfg.get('cameras', [])):
+            continue
+        cfg.setdefault('cameras', []).append({
+            'id': cam_id, 'name': name, 'url': rtsp,
+            'use_substream': False, 'fill_mode': 'stretch',
+        })
+        added.append(name)
+    if added:
+        save_config(cfg)
+        reload_display()
+    return jsonify({'ok': True, 'added': added})
 
 if __name__=='__main__':
     app.run(host='0.0.0.0', port=5000, debug=False)
