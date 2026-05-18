@@ -476,6 +476,11 @@ def _setup_try_start_ap():
             'password', 'jjsmart123',
             'band',     'bg',
         ], capture_output=True, text=True, timeout=20)
+        # Disable WPS so phones see a password prompt, not a PIN prompt
+        subprocess.run([
+            'nmcli', 'con', 'modify', 'VideoWall-Hotspot',
+            '802-11-wireless-security.wps-method', '0',
+        ], capture_output=True)
         time.sleep(3)
         active = _setup_ap_active()
         if active:
@@ -512,7 +517,7 @@ def show_setup_screen():
 
     feh_proc = None
     last_ip = _setup_get_eth_ip()
-    last_ap = _setup_ap_active()
+    last_ap = False   # always False — screen was generated before AP started
     last_ap_attempt = 0.0
 
     def _start_feh():

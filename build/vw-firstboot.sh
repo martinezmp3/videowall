@@ -243,7 +243,7 @@ run_step 1 bash -c '
         mpv ffmpeg \
         xorg x11-xserver-utils xdotool \
         feh scrot \
-        network-manager wpasupplicant \
+        network-manager wpasupplicant dnsmasq-base \
         nginx openssl \
         vainfo intel-media-va-driver libva-drm2 libva-x11-2 \
         net-tools nmap fail2ban ufw \
