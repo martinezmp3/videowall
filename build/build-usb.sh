@@ -60,11 +60,17 @@ echo ""
 # ── Build dependencies ────────────────────────────────────────────────────────
 info "Checking build tools..."
 # Enable non-free-firmware for WiFi firmware packages.
-# Debian 12 Docker uses the new DEB822 format (/etc/apt/sources.list.d/debian.sources)
-# so we check all sources and add a plain-format line unconditionally.
+# Debian 12 Docker uses DEB822 format (debian.sources); adding a plain-format
+# duplicate triggers a Signed-By conflict, so patch the existing file instead.
 if ! grep -rq "non-free-firmware" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
-    echo "deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware" \
-        > /etc/apt/sources.list.d/nonfree.list
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then
+        sed -i 's/^Components:.*/& non-free non-free-firmware/' \
+            /etc/apt/sources.list.d/debian.sources
+    else
+        echo "deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] \
+http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware" \
+            > /etc/apt/sources.list.d/nonfree.list
+    fi
 fi
 apt-get update -qq > /dev/null 2>&1
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
