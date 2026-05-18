@@ -441,10 +441,32 @@ def _setup_ap_active():
     except Exception:
         return False
 
+def _setup_wifi_device_ready():
+    """Return True if any WiFi device is in a state where a hotspot can start."""
+    try:
+        out = subprocess.check_output(
+            ['nmcli', '-t', '-f', 'DEVICE,STATE,TYPE', 'dev'],
+            text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            parts = line.split(':')
+            if len(parts) >= 3 and parts[2].strip() == 'wifi':
+                state = parts[1].strip()
+                if state not in ('unavailable', 'unmanaged'):
+                    log.debug(f"WiFi device {parts[0]} state: {state}")
+                    return True
+    except Exception:
+        pass
+    return False
+
 def _setup_try_start_ap():
-    """Attempt to bring up the VideoWall-Setup WiFi hotspot."""
+    """Attempt to bring up the VideoWall-Setup WiFi hotspot.
+    Returns immediately (False) if the WiFi device isn't ready yet — the
+    caller is responsible for retrying."""
     if _setup_ap_active():
         return True
+    if not _setup_wifi_device_ready():
+        log.info("WiFi device not ready — will retry AP startup later")
+        return False
     log.info("Setup mode: starting WiFi hotspot 'VideoWall-Setup'...")
     try:
         r = subprocess.run([
@@ -459,7 +481,7 @@ def _setup_try_start_ap():
         if active:
             log.info("WiFi AP started: VideoWall-Setup @ 10.42.0.1")
         else:
-            log.warning(f"WiFi AP did not start (no adapter?): {r.stderr.strip()}")
+            log.warning(f"WiFi AP did not start: {r.stderr.strip()}")
         return active
     except Exception as e:
         log.warning(f"AP start failed: {e}")
@@ -479,7 +501,10 @@ def show_setup_screen():
     env = {**os.environ, "DISPLAY": ":0"}
 
     log.info("Setup mode: starting WiFi AP and generating setup screen...")
-    _setup_try_start_ap()
+
+    # Start AP in a background thread so the setup screen appears immediately
+    # even if the WiFi device takes a while to become available after boot.
+    threading.Thread(target=_setup_try_start_ap, daemon=True).start()
     _setup_regen_screen()
 
     subprocess.run(["xsetroot", "-solid", "black"], env=env)
@@ -488,6 +513,7 @@ def show_setup_screen():
     feh_proc = None
     last_ip = _setup_get_eth_ip()
     last_ap = _setup_ap_active()
+    last_ap_attempt = 0.0
 
     def _start_feh():
         nonlocal feh_proc
@@ -520,6 +546,15 @@ def show_setup_screen():
         # Detect network changes and refresh the screen
         cur_ip = _setup_get_eth_ip()
         cur_ap = _setup_ap_active()
+
+        # Keep retrying AP startup every 30 s until it comes up.
+        # Handles race where WiFi device is "unavailable" when supervisor first starts.
+        now = time.time()
+        if not cur_ap and now - last_ap_attempt >= 30:
+            last_ap_attempt = now
+            log.info("AP not active — retrying hotspot startup...")
+            threading.Thread(target=_setup_try_start_ap, daemon=True).start()
+
         if cur_ip != last_ip or cur_ap != last_ap:
             log.info(f"Network change: IP={cur_ip}, AP={cur_ap} — refreshing setup screen")
             last_ip, last_ap = cur_ip, cur_ap
