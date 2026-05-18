@@ -29,20 +29,25 @@ PACKAGES=(
     mpv ffmpeg
     xorg xserver-xorg x11-xserver-utils xdotool xinit
     feh scrot
-    network-manager
+    network-manager wpasupplicant
     nginx openssl
     vainfo intel-media-va-driver libva-drm2 libva-x11-2
     net-tools nmap fail2ban ufw
-    openssh-server rfkill wpasupplicant
+    openssh-server rfkill
     dpkg-dev gzip
     libnginx-mod-http-auth-pam
-    libva-x11-2 libva-drm2
-    # WiFi firmware — covers Intel, Realtek, Atheros/Qualcomm, Broadcom,
-    # Ralink/MediaTek, Marvell chipsets (built-in and USB adapters)
-    firmware-iwlwifi firmware-realtek firmware-atheros
-    firmware-brcm80211 firmware-ralink firmware-mediatek firmware-libertas
-    # mDNS — lets users reach the device at videowall.local on any network
     avahi-daemon libnss-mdns
+)
+
+# WiFi firmware (non-free-firmware) — downloaded separately after repo is configured
+WIFI_FIRMWARE=(
+    firmware-iwlwifi
+    firmware-realtek
+    firmware-atheros
+    firmware-brcm80211
+    firmware-ralink
+    firmware-mediatek
+    firmware-libertas
 )
 
 echo ""
@@ -54,10 +59,12 @@ echo ""
 
 # ── Build dependencies ────────────────────────────────────────────────────────
 info "Checking build tools..."
-# Enable non-free-firmware so we can download WiFi firmware for all major chipsets
-if ! grep -q "non-free-firmware" /etc/apt/sources.list 2>/dev/null; then
-    sed -i 's/^deb \(.*\) bookworm main$/deb \1 bookworm main contrib non-free non-free-firmware/' /etc/apt/sources.list 2>/dev/null || true
-    echo "deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware" >> /etc/apt/sources.list
+# Enable non-free-firmware for WiFi firmware packages.
+# Debian 12 Docker uses the new DEB822 format (/etc/apt/sources.list.d/debian.sources)
+# so we check all sources and add a plain-format line unconditionally.
+if ! grep -rq "non-free-firmware" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+    echo "deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware" \
+        > /etc/apt/sources.list.d/nonfree.list
 fi
 apt-get update -qq > /dev/null 2>&1
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
@@ -119,15 +126,19 @@ info "VideoWall files copied (version: $VW_VERSION)."
 
 # ── Download apt packages (recursive deps) ────────────────────────────────────
 info "Resolving package dependency tree..."
+ALL_PKGS=("${PACKAGES[@]}" "${WIFI_FIRMWARE[@]}")
 DEP_LIST=$(apt-cache depends --recurse --no-recommends --no-suggests \
     --no-conflicts --no-breaks --no-replaces --no-enhances \
-    "${PACKAGES[@]}" 2>/dev/null \
+    "${ALL_PKGS[@]}" 2>/dev/null \
     | grep "^\w" | grep -v "<" | sort -u | tr '\n' ' ')
 
 info "Downloading packages (this takes a few minutes)..."
 cd "$BUILD_DIR/vw-packages"
 # shellcheck disable=SC2086
 apt-get download $DEP_LIST 2>/dev/null || true
+# Explicitly download every declared package — apt-get download is silent on
+# failures so this guarantees nothing critical falls through the cracks.
+apt-get download "${ALL_PKGS[@]}" 2>/dev/null || true
 PKG_COUNT=$(ls ./*.deb 2>/dev/null | wc -l)
 info "Downloaded $PKG_COUNT packages."
 

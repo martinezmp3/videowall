@@ -243,11 +243,14 @@ run_step 1 bash -c '
         mpv ffmpeg \
         xorg x11-xserver-utils xdotool \
         feh scrot \
-        network-manager \
+        network-manager wpasupplicant \
         nginx openssl \
         vainfo intel-media-va-driver libva-drm2 libva-x11-2 \
         net-tools nmap fail2ban ufw \
-        openssh-server rfkill
+        openssh-server rfkill \
+        avahi-daemon libnss-mdns \
+        firmware-iwlwifi firmware-realtek firmware-atheros \
+        firmware-brcm80211 firmware-ralink firmware-mediatek firmware-libertas
 '
 
 # ── Step 2: Python packages ───────────────────────────────────────────────────
