@@ -1094,19 +1094,97 @@ DEFAULT_PROBE_CREDS = [
 
 # ── Brand-specific NVR discovery ──────────────────────────────────────────────
 
-import urllib.request as _ureq, urllib.parse as _uparse, hashlib as _hashlib
+import urllib.request as _ureq, urllib.parse as _uparse, urllib.error as _uerr, hashlib as _hashlib
 import http.cookiejar as _cookiejar
 
 def _url_encode_creds(user, pwd):
     return _uparse.quote(user, safe=''), _uparse.quote(pwd, safe='')
 
+def _dahua_cgi_opener(ip, user, pwd, port=80):
+    """Try HTTP Digest auth on Dahua CGI endpoint. Returns opener, '__BLOCKED__' (IP filter 403), or None."""
+    pm = _ureq.HTTPPasswordMgrWithDefaultRealm()
+    pm.add_password(None, f'http://{ip}:{port}/', user, pwd)
+    opener = _ureq.build_opener(_ureq.HTTPDigestAuthHandler(pm),
+                                _ureq.HTTPBasicAuthHandler(pm))
+    try:
+        opener.open(f'http://{ip}:{port}/cgi-bin/magicBox.cgi?action=getSystemInfo', timeout=6)
+        return opener
+    except _uerr.HTTPError as e:
+        if e.code == 403:
+            return '__BLOCKED__'  # IP filter is rejecting this device's IP
+        return None
+    except Exception:
+        return None
+
+def _rtsp_describe_auth(ip, user, pwd, path, port=554, timeout=6):
+    """Manual RTSP Digest auth + DESCRIBE. Returns SDP text or None."""
+    uri = f'rtsp://{ip}:{port}{path}'
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(f'OPTIONS {uri} RTSP/1.0\r\nCSeq: 1\r\n\r\n'.encode())
+            resp = s.recv(2048).decode(errors='replace')
+            nonce_m = re.search(r'nonce="([^"]+)"', resp)
+            realm_m = re.search(r'realm="([^"]+)"', resp)
+            if not nonce_m or not realm_m:
+                return None
+            nonce = nonce_m.group(1); realm = realm_m.group(1)
+            ha1 = _hashlib.md5(f'{user}:{realm}:{pwd}'.encode()).hexdigest()
+            ha2 = _hashlib.md5(f'DESCRIBE:{uri}'.encode()).hexdigest()
+            response = _hashlib.md5(f'{ha1}:{nonce}:{ha2}'.encode()).hexdigest()
+            auth = (f'Digest username="{user}", realm="{realm}", nonce="{nonce}", '
+                    f'uri="{uri}", response="{response}"')
+            s.sendall((f'DESCRIBE {uri} RTSP/1.0\r\nCSeq: 2\r\n'
+                       f'Authorization: {auth}\r\nAccept: application/sdp\r\n\r\n').encode())
+            data = b''
+            while True:
+                chunk = s.recv(4096)
+                if not chunk: break
+                data += chunk
+                if b'\r\n\r\n' in data:
+                    hdr = data.split(b'\r\n\r\n')[0].decode(errors='replace')
+                    if '200 OK' not in hdr:
+                        return None
+                    cl = re.search(r'Content-Length:\s*(\d+)', hdr, re.I)
+                    if cl:
+                        bs = data.index(b'\r\n\r\n') + 4
+                        if len(data) - bs >= int(cl.group(1)):
+                            break
+                    else:
+                        break
+            return data.decode(errors='replace') if b'200 OK' in data else None
+    except Exception:
+        return None
+
+def _parse_dahua_sdp(sdp):
+    """Extract video codec from Dahua SDP (payload type from m=video line)."""
+    video_pt = None
+    for line in sdp.splitlines():
+        if line.startswith('m=video'):
+            parts = line.split()
+            if len(parts) >= 4:
+                video_pt = parts[3]
+        if video_pt and line.startswith(f'a=rtpmap:{video_pt}'):
+            m = re.search(r'a=rtpmap:\d+\s+(\S+)/', line)
+            if m:
+                return m.group(1).upper()
+    return 'H264'
+
 def _dahua_login(ip, user, pwd, port=80):
-    """Login to Dahua NVR via RPC2. Returns (session_id, opener) or (None, None)."""
+    """Login to Dahua NVR. Tries CGI HTTP Digest (newer firmware) then RPC2 (older).
+    Returns (session_or_sentinel, opener) or (None, None)."""
+    # Newer Dahua NVR NEXT firmware uses CGI with standard HTTP Digest auth
+    opener = _dahua_cgi_opener(ip, user, pwd, port)
+    if opener == '__BLOCKED__':
+        return '__BLOCKED__', None
+    if opener:
+        return '__CGI__', opener
+
+    # Older firmware uses RPC2 challenge-response
     cj = _cookiejar.CookieJar()
     opener = _ureq.build_opener(_ureq.HTTPCookieProcessor(cj))
     base = f'http://{ip}:{port}'
     try:
-        # Step 1 — get challenge
         ch_req = _ureq.Request(f'{base}/RPC2_Login',
             data=json.dumps({"method":"global.login","params":{
                 "userName":user,"password":"","clientType":"Web3.0","loginType":"Direct"},
@@ -1114,10 +1192,7 @@ def _dahua_login(ip, user, pwd, port=80):
             headers={'Content-Type':'application/json'})
         ch = json.loads(opener.open(ch_req, timeout=8).read())
         p = ch.get('params', {})
-        random_val = p.get('random','')
-        realm = p.get('realm','')
-        opaque = p.get('opaque','')
-        # Step 2 — respond with Dahua-specific hash: md5(user:random:md5(password).upper())
+        random_val = p.get('random',''); realm = p.get('realm',''); opaque = p.get('opaque','')
         pwd_hash = _hashlib.md5(pwd.encode()).hexdigest().upper()
         login_hash = _hashlib.md5(f"{user}:{random_val}:{pwd_hash}".encode()).hexdigest().upper()
         lo_req = _ureq.Request(f'{base}/RPC2_Login',
@@ -1134,7 +1209,11 @@ def _dahua_login(ip, user, pwd, port=80):
     return None, None
 
 def _dahua_get_channels(ip, session, opener, user, pwd, port=80, max_ch=64):
-    """Query Dahua RPC2 for channel count and return list of channel RTSP dicts."""
+    """Return Dahua channel list. Uses CGI Digest API for newer firmware, RPC2 for older."""
+    if session == '__CGI__':
+        return _dahua_get_channels_cgi(ip, opener, user, pwd, port)
+
+    # Older RPC2 path
     base = f'http://{ip}:{port}'
     channels = []
     try:
@@ -1167,6 +1246,81 @@ def _dahua_get_channels(ip, session, opener, user, pwd, port=80, max_ch=64):
                               'codec': info['codec'], 'w': info['w'], 'h': info['h']})
     return channels
 
+def _dahua_get_channels_cgi(ip, opener, user, pwd, port=80):
+    """Get Dahua channels via CGI HTTP Digest API (newer NVR NEXT firmware).
+    Uses RemoteDevice config to identify enabled channels (Enable=true, real IP address).
+    Falls back to ChannelTitle if RemoteDevice unavailable. Gets resolution from Encode config."""
+    # RemoteDevice: authoritative list of cameras registered to NVR channels
+    try:
+        r = opener.open(f'http://{ip}:{port}/cgi-bin/configManager.cgi?action=getConfig&name=RemoteDevice', timeout=10)
+        remote_body = r.read().decode(errors='replace')
+    except Exception:
+        remote_body = ''
+
+    # Parse enabled indices: Enable=true AND Address is not a placeholder 0.0.0.0 / 192.168.0.0
+    _EMPTY_ADDRS = {'192.168.0.0', '0.0.0.0', ''}
+    enabled_indices = set()
+    rd_names = {}
+    if remote_body:
+        for m in re.finditer(r'NETCAMERA_INFO_(\d+)\.Enable=(true|false)', remote_body):
+            if m.group(2) != 'true':
+                continue
+            idx = int(m.group(1))
+            addr_m = re.search(rf'NETCAMERA_INFO_{idx}\.Address=(\S+)', remote_body)
+            if addr_m and addr_m.group(1) not in _EMPTY_ADDRS:
+                enabled_indices.add(idx)
+        # VideoInputs[0].Name is the camera's display name (set in NVR channel config)
+        for m in re.finditer(r'NETCAMERA_INFO_(\d+)\.VideoInputs\[0\]\.Name=(.*)', remote_body):
+            rd_names[int(m.group(1))] = m.group(2).strip()
+
+    # Fall back to ChannelTitle if RemoteDevice gave nothing
+    try:
+        r = opener.open(f'http://{ip}:{port}/cgi-bin/configManager.cgi?action=getConfig&name=ChannelTitle', timeout=8)
+        title_body = r.read().decode(errors='replace')
+    except Exception:
+        title_body = ''
+    ct_names = {int(m[0]): m[1].strip()
+                for m in re.findall(r'table\.ChannelTitle\[(\d+)\]\.Name=(.+)', title_body)}
+
+    if not enabled_indices:
+        # No RemoteDevice data — use any channel that has a non-IPC, non-empty name
+        enabled_indices = {idx for idx, name in ct_names.items() if name and name != 'IPC'}
+
+    try:
+        r = opener.open(f'http://{ip}:{port}/cgi-bin/configManager.cgi?action=getConfig&name=Encode', timeout=10)
+        encode_body = r.read().decode(errors='replace')
+    except Exception:
+        encode_body = ''
+
+    u, p = _url_encode_creds(user, pwd)
+    channels = []
+
+    for idx in sorted(enabled_indices):
+        ch = idx + 1
+        # Best display name: RemoteDevice VideoInputs name, then ChannelTitle, then Channel N
+        name = rd_names.get(idx) or ct_names.get(idx) or ''
+        if not name or name == 'IPC':
+            name = f'Channel {ch}'
+
+        w, h, codec = 0, 0, 'H264'
+        wm = re.search(rf'Encode\[{idx}\]\.MainFormat\[0\]\.Video\.Width=(\d+)', encode_body)
+        hm = re.search(rf'Encode\[{idx}\]\.MainFormat\[0\]\.Video\.Height=(\d+)', encode_body)
+        cm = re.search(rf'Encode\[{idx}\]\.MainFormat\[0\]\.Video\.Compression=(\S+)', encode_body)
+        if wm and hm:
+            w, h = int(wm.group(1)), int(hm.group(1))
+        if cm:
+            codec = cm.group(1).upper().replace('.', '')
+
+        channels.append({
+            'channel': ch,
+            'name': name,
+            'main_url': f'rtsp://{u}:{p}@{ip}:554/cam/realmonitor?channel={ch}&subtype=0',
+            'sub_url':  f'rtsp://{u}:{p}@{ip}:554/cam/realmonitor?channel={ch}&subtype=1',
+            'codec': codec, 'w': w, 'h': h
+        })
+
+    return channels
+
 def _hikvision_get_channels(ip, user, pwd, port=80):
     """Query Hikvision ISAPI for channel list; return list of channel RTSP dicts."""
     pm = _ureq.HTTPPasswordMgrWithDefaultRealm()
@@ -1181,24 +1335,17 @@ def _hikvision_get_channels(ip, user, pwd, port=80):
 
     channels = []
     u, p = _url_encode_creds(user, pwd)
-    from concurrent.futures import ThreadPoolExecutor
 
     # Parse channel IDs from XML  e.g. <id>101</id>
     ch_ids = [int(m) for m in re.findall(r'<id>(\d+)</id>', body) if int(m) % 100 == 1]
     if not ch_ids:
         return None
 
-    def _probe_ch(ch_id):
+    for ch_id in ch_ids:
         ch_num = ch_id // 100
         main = f'rtsp://{u}:{p}@{ip}:554/Streaming/Channels/{ch_id}'
         sub  = f'rtsp://{u}:{p}@{ip}:554/Streaming/Channels/{ch_id + 1}'
-        info = _probe_rtsp_url(main, timeout=4)
-        return ch_num, main, sub, info
-
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(_probe_ch, ch_ids))
-
-    for ch_num, main, sub, info in results:
+        info = _probe_rtsp_url(main, timeout=6)
         if info:
             channels.append({'channel': ch_num, 'main_url': main, 'sub_url': sub,
                               'codec': info['codec'], 'w': info['w'], 'h': info['h']})
@@ -1214,8 +1361,11 @@ def _detect_brand(ip):
     for url, brand in checks:
         try:
             with _ureq.urlopen(_ureq.Request(url, headers={'User-Agent':'VideoWall/1.0'}), timeout=3) as r:
-                if r.status in (200, 401):
+                if r.status == 200:
                     return brand
+        except _uerr.HTTPError as e:
+            if e.code in (200, 401, 403):  # endpoint exists, auth required
+                return brand
         except Exception:
             pass
     # Port 37777 is Dahua SDK
@@ -1464,6 +1614,11 @@ def discovery_probe():
     brand = _detect_brand(ip)
     if brand == 'dahua' and usr:
         session, opener = _dahua_login(ip, usr, pwd)
+        if session == '__BLOCKED__':
+            return jsonify({'ok': False, 'error':
+                f'Dahua NVR at {ip} is blocking access from this device (HTTP 403 — IP filter). '
+                'In the NVR web UI go to: Setup → System → Security → Firewall, '
+                'then add the VideoWall device IP to the trusted/allow list.'})
         if session:
             channels = _dahua_get_channels(ip, session, opener, usr, pwd)
             if channels:
@@ -1580,7 +1735,7 @@ def discovery_add_nvr():
         if any(c.get('id') == cam_id for c in cfg.get('cameras', [])):
             continue
         cam = {'id': cam_id, 'name': name, 'url': main_url,
-               'use_substream': False, 'fill_mode': 'stretch'}
+               'use_substream': bool(sub_url), 'fill_mode': 'stretch'}
         if sub_url:
             cam['substream'] = sub_url
         cfg.setdefault('cameras', []).append(cam)

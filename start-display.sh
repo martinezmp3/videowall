@@ -37,7 +37,8 @@ FIRST=1
 while IFS= read -r line; do
     OUTPUT=$(echo "$line" | awk '{print $1}')
     PREF=$(xrandr | grep -A1 "^${OUTPUT} connected" | tail -1 | awk '{print $1}')
-    [ -z "$PREF" ] && continue
+    # Must look like a resolution (e.g. 1920x1080) — skips phantom HPD with no EDID modes
+    [[ ! "$PREF" =~ ^[0-9]+x[0-9]+ ]] && continue
     W=$(echo "$PREF" | cut -dx -f1)
     echo "External: $OUTPUT  ${PREF}  pos=${X_OFFSET}x0"
     if [ "$FIRST" -eq 1 ]; then

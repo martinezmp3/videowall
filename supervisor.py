@@ -5,7 +5,7 @@ from email.mime.text import MIMEText
 
 CONFIG_PATH = "/opt/videowall/config.yml"
 STATE_FILE        = "/opt/videowall/state.json"
-SECOND_SCREEN_IMG = "/opt/videowall/static/second_screen_setup.png"
+SETUP_SCREEN_IMG  = "/opt/videowall/static/setup_screen.png"
 
 from logging.handlers import RotatingFileHandler as _RFH
 
@@ -267,15 +267,15 @@ class MonitorManager:
         self.procs = []
 
     def _show_setup_image(self):
-        """Display the second-screen instruction image on this monitor's area."""
-        if not os.path.exists(SECOND_SCREEN_IMG):
+        """Display the setup/config screen while waiting for a playlist to be assigned."""
+        if not os.path.exists(SETUP_SCREEN_IMG):
             return
         if self._setup_proc and self._setup_proc.poll() is None:
             return  # already showing
         geo = self.geo
         env = {**os.environ, "DISPLAY": ":0"}
         self._setup_proc = subprocess.Popen([
-            "mpv", SECOND_SCREEN_IMG,
+            "mpv", SETUP_SCREEN_IMG,
             f"--geometry={geo['w']}x{geo['h']}+{geo['x']}+{geo['y']}",
             "--no-border", "--loop-file=inf", "--keepaspect=no",
             "--vo=gpu", "--gpu-context=x11egl", "--ontop", "--really-quiet",

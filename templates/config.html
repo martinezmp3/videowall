@@ -710,6 +710,8 @@ function mergeResults(cameras) {
       if (existing.contains(document.activeElement)) return;
       // Don't re-render if state hasn't changed
       if (existing.dataset.state === cam.state) return;
+      // Never downgrade an NVR card — probe result beats scan result
+      if (existing.dataset.state === 'nvr') return;
     }
     const card = buildCameraCard(cam);
     if (existing) box.replaceChild(card, existing);
@@ -729,18 +731,29 @@ function buildCameraCard(cam) {
     const cred  = cam.auto_pass
       ? `<span class="badge bg-warning text-dark ms-1">auto: ${cam.auto_user}/${cam.auto_pass}</span>`
       : `<span class="badge bg-warning text-dark ms-1">auto: no password</span>`;
-    const rows = (cam.channels||[]).map(ch => `
+    const rows = (cam.channels||[]).map(ch => {
+      const res = ch.w && ch.h ? `${ch.w}×${ch.h}` : '';
+      const codec = ch.codec || '';
+      const hasSub = !!ch.sub_url;
+      const badge = hasSub
+        ? `<span class="badge bg-success ms-1" title="Low-res substream available">sub</span>`
+        : `<span class="badge bg-secondary ms-1" title="Main stream only">main</span>`;
+      return `
       <tr>
         <td class="text-muted ps-2" style="width:50px">Ch ${ch.channel}</td>
-        <td><input class="form-control form-control-sm" id="nvrname-${key}-${ch.channel}"
-             value="${cam.ip} Ch${ch.channel}"></td>
+        <td>
+          <input class="form-control form-control-sm" id="nvrname-${key}-${ch.channel}"
+               value="${ch.name || cam.ip + ' Ch' + ch.channel}">
+          <small class="text-muted">${codec}${res ? ' · '+res : ''}${badge}</small>
+        </td>
         <td class="text-end pe-2">
           <button class="btn btn-outline-success btn-sm"
             onclick="addNvrChannel('${cam.ip}',${ch.channel},'${ch.main_url}','${ch.sub_url||''}')">
             Add
           </button>
         </td>
-      </tr>`).join('');
+      </tr>`;
+    }).join('');
     card.innerHTML = `
       <div class="card-body">
         <div class="d-flex align-items-center gap-2 flex-wrap mb-2">
