@@ -210,20 +210,40 @@ def _auto_add_monitors(config, geometries):
     if added:
         save_config(config)
 
+def _get_device_ip():
+    """Return the first non-AP global IPv4 address, or None."""
+    try:
+        out = subprocess.check_output(['ip', '-4', 'addr', 'show', 'scope', 'global'],
+                                      text=True, stderr=subprocess.DEVNULL)
+        for m in re.finditer(r'inet ([\d.]+)', out):
+            if not m.group(1).startswith('10.42.'):
+                return m.group(1)
+    except Exception:
+        pass
+    return None
+
 def screen_monitor():
-    """Poll xrandr every 15 s; trigger SIGUSR1 when monitor count changes."""
+    """Poll every 15 s: reload on monitor count change, regen setup screen on IP change."""
     last_count = -1
+    last_ip    = _get_device_ip()
     while True:
         time.sleep(15)
         try:
             count = len(get_monitor_geometries())
             if last_count < 0:
                 last_count = count
-                continue
-            if count != last_count:
+            elif count != last_count:
                 log.info(f"Display change: {last_count} → {count} monitor(s) — reloading")
                 last_count = count
                 os.kill(os.getpid(), signal.SIGUSR1)
+
+            cur_ip = _get_device_ip()
+            if cur_ip != last_ip:
+                log.info(f"IP change: {last_ip} → {cur_ip} — regenerating setup screen")
+                last_ip = cur_ip
+                _setup_regen_screen()
+                # Signal all MonitorManagers to refresh the displayed image
+                os.kill(os.getpid(), signal.SIGUSR2)
         except Exception as e:
             log.error(f"Screen monitor: {e}")
 
@@ -600,7 +620,8 @@ def main():
         m = MonitorManager(mon, geometries[i], cam_index, playlist_index)
         m.start(); managers.append(m)
 
-    _reload = threading.Event()
+    _reload        = threading.Event()
+    _refresh_setup = threading.Event()
 
     def shutdown(sig, frame):
         log.info("Shutting down...")
@@ -610,12 +631,23 @@ def main():
     def on_reload(sig, frame):
         _reload.set()
 
+    def on_refresh_setup(sig, frame):
+        _refresh_setup.set()
+
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT,  shutdown)
     signal.signal(signal.SIGUSR1, on_reload)
+    signal.signal(signal.SIGUSR2, on_refresh_setup)
 
     while True:
         time.sleep(1)
+        if _refresh_setup.is_set():
+            _refresh_setup.clear()
+            log.info("IP changed — refreshing setup screen on all idle monitors")
+            for m in managers:
+                if m._setup_proc and m._setup_proc.poll() is None:
+                    m._setup_proc.kill()
+                    m._setup_proc = None
         if not _reload.is_set():
             continue
         _reload.clear()

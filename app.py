@@ -122,12 +122,25 @@ def reload_display():
 @app.route('/')
 @login_required
 def dashboard():
+    client_ip = request.remote_addr or ''
+    if client_ip.startswith('10.42.'):
+        return redirect('/wifi-setup')
     return render_template('dashboard.html', cfg=load_config(), sys=sysinfo())
 
 @app.route('/config')
 @login_required
 def config_page():
+    # When the client is connecting via the AP hotspot (10.42.0.x), redirect to the
+    # simplified WiFi-setup page — only WiFi + SSH needed, not the full config UI.
+    client_ip = request.remote_addr or ''
+    if client_ip.startswith('10.42.'):
+        return redirect('/wifi-setup')
     return render_template('config.html', cfg=load_config())
+
+@app.route('/wifi-setup')
+@login_required
+def wifi_setup_page():
+    return render_template('wifi_setup.html')
 
 # ── Cameras ───────────────────────────────────────────────
 @app.route('/api/camera/add', methods=['POST'])

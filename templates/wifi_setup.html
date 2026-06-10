@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VideoWall — Connect to WiFi</title>
+<link rel="stylesheet" href="/static/bootstrap.min.css">
+<style>
+body{background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:1.5rem 1rem}
+.card{background:#161b22;border:1px solid #30363d;border-radius:12px;width:100%;max-width:480px}
+.card-header{background:#1c2128;border-bottom:1px solid #30363d;border-radius:12px 12px 0 0;padding:.9rem 1.2rem;font-weight:700;font-size:1rem;color:#58a6ff}
+.form-control,.form-select{background:#0d1117;color:#e6edf3;border:1px solid #30363d;font-size:.9rem}
+.form-control:focus,.form-select:focus{background:#0d1117;color:#e6edf3;border-color:#58a6ff;box-shadow:none}
+label{color:#8b949e;font-size:.78rem;margin-bottom:.3rem;display:block}
+.net-item{background:#1c2128;border:1px solid #30363d;border-radius:8px;padding:.65rem .9rem;cursor:pointer;display:flex;align-items:center;gap:.75rem;margin-bottom:.4rem;transition:border-color .15s}
+.net-item:hover,.net-item.selected{border-color:#58a6ff}
+.net-item .ssid{font-weight:600;font-size:.9rem;flex:1}
+.net-item .signal{font-size:.75rem;color:#8b949e;white-space:nowrap}
+.net-item .lock{color:#8b949e;font-size:.8rem}
+.spinner-sm{width:1rem;height:1rem}
+.status-box{border-radius:8px;padding:.65rem .9rem;font-size:.85rem;margin-top:.75rem}
+.status-ok{background:#122814;border:1px solid #3fb950;color:#3fb950}
+.status-err{background:#2d1515;border:1px solid #da3633;color:#f85149}
+.status-info{background:#141d2d;border:1px solid #58a6ff;color:#58a6ff}
+.brand{color:#58a6ff;font-size:1.1rem;font-weight:700;margin-bottom:1.5rem;text-align:center}
+.brand small{display:block;color:#8b949e;font-size:.78rem;font-weight:400;margin-top:.2rem}
+.divider{border-color:#30363d;margin:1rem 0}
+.form-check-input:checked{background-color:#58a6ff;border-color:#58a6ff}
+</style>
+</head>
+<body>
+<div class="brand">
+  JJ Smart Solutions — VideoWall
+  <small>Connect this device to your WiFi network</small>
+</div>
+
+<!-- WiFi card -->
+<div class="card mb-3">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span>WiFi Networks</span>
+    <button class="btn btn-sm btn-outline-secondary" id="scanBtn" onclick="startScan()">
+      <span id="scanSpinner" class="spinner-border spinner-sm me-1 d-none" role="status"></span>
+      Scan
+    </button>
+  </div>
+  <div class="card-body p-3">
+    <div id="netList"><p class="text-muted small mb-0">Scanning for networks…</p></div>
+    <hr class="divider">
+    <div id="connectForm" style="display:none">
+      <label>Selected network</label>
+      <div class="mb-2 fw-bold" id="selectedSSID" style="color:#e6edf3"></div>
+      <label for="wifiPwd">Password</label>
+      <input type="password" class="form-control mb-3" id="wifiPwd" placeholder="WiFi password" autocomplete="off">
+      <button class="btn btn-primary w-100" onclick="connectWifi()">Connect</button>
+    </div>
+    <div id="wifiStatus"></div>
+  </div>
+</div>
+
+<!-- SSH card -->
+<div class="card mb-3">
+  <div class="card-header">Remote Access (SSH)</div>
+  <div class="card-body p-3">
+    <div class="form-check form-switch mb-1">
+      <input class="form-check-input" type="checkbox" id="sshToggle" onchange="toggleSSH(this.checked)">
+      <label class="form-check-label" for="sshToggle" style="color:#e6edf3;font-size:.9rem">Enable SSH</label>
+    </div>
+    <p class="text-muted small mb-0">Allows remote terminal access. Disable when not needed.</p>
+    <div id="sshStatus"></div>
+  </div>
+</div>
+
+<div class="text-muted small text-center mb-3">
+  After connecting to WiFi, open <strong>https://&lt;device-ip&gt;</strong> for full configuration.
+</div>
+
+<script src="/static/bootstrap.bundle.min.js"></script>
+<script>
+let selectedNet = null;
+
+async function startScan() {
+  document.getElementById('scanSpinner').classList.remove('d-none');
+  document.getElementById('scanBtn').disabled = true;
+  document.getElementById('netList').innerHTML = '<p class="text-muted small mb-0">Scanning…</p>';
+  document.getElementById('connectForm').style.display = 'none';
+  selectedNet = null;
+  try {
+    const r = await fetch('/api/network/wifi/scan', {method:'POST'});
+    const d = await r.json();
+    renderNets(d.networks || []);
+  } catch(e) {
+    document.getElementById('netList').innerHTML = '<p class="text-danger small mb-0">Scan failed.</p>';
+  } finally {
+    document.getElementById('scanSpinner').classList.add('d-none');
+    document.getElementById('scanBtn').disabled = false;
+  }
+}
+
+function renderNets(nets) {
+  if (!nets || nets.length === 0) {
+    document.getElementById('netList').innerHTML = '<p class="text-muted small mb-0">No networks found. Try scanning again.</p>';
+    return;
+  }
+  // signal is 0-100 from nmcli
+  const bars = s => s >= 75 ? '▂▄▆█' : s >= 50 ? '▂▄▆' : s >= 25 ? '▂▄' : '▂';
+  const html = nets.map(n => {
+    const lock = n.security ? ' 🔒' : '';
+    const inUse = n.in_use ? ' ✓' : '';
+    return `<div class="net-item${n.in_use ? ' selected' : ''}" onclick="selectNet(this, '${n.ssid.replace(/'/g,"\\'")}', ${n.security ? 1 : 0})">
+      <span class="ssid">${n.ssid}${inUse}</span>
+      <span class="signal">${bars(n.signal)} ${n.signal}%${lock}</span>
+    </div>`;
+  }).join('');
+  document.getElementById('netList').innerHTML = html;
+}
+
+function selectNet(el, ssid, needsPwd) {
+  selectedNet = ssid;
+  document.querySelectorAll('.net-item').forEach(e => e.classList.remove('selected'));
+  el.classList.add('selected');
+  document.getElementById('selectedSSID').textContent = ssid;
+  document.getElementById('wifiPwd').value = '';
+  document.getElementById('wifiPwd').style.display = needsPwd ? '' : 'none';
+  document.getElementById('wifiPwd').previousElementSibling.style.display = needsPwd ? '' : 'none';
+  document.getElementById('connectForm').style.display = '';
+  if (needsPwd) document.getElementById('wifiPwd').focus();
+}
+
+async function connectWifi() {
+  if (!selectedNet) return;
+  const pwd = document.getElementById('wifiPwd').value;
+  const statusEl = document.getElementById('wifiStatus');
+  statusEl.innerHTML = '<div class="status-box status-info">Connecting… this may take 15–30 seconds.</div>';
+  try {
+    const fd = new FormData();
+    fd.append('ssid', selectedNet);
+    fd.append('password', pwd);
+    const r = await fetch('/api/network/wifi/connect', {method:'POST', body: fd});
+    const d = await r.json();
+    if (d.ok) {
+      statusEl.innerHTML = `<div class="status-box status-ok">✓ ${d.msg || 'Connected! The hotspot will stop. Find the device IP on screen or your router.'}</div>`;
+    } else {
+      statusEl.innerHTML = `<div class="status-box status-err">✗ ${d.error || 'Connection failed.'}</div>`;
+    }
+  } catch(e) {
+    statusEl.innerHTML = '<div class="status-box status-ok">✓ Connecting — hotspot stopping. Check the device screen for the new IP.</div>';
+  }
+}
+
+async function toggleSSH(on) {
+  try {
+    const r = await fetch(on ? '/api/system/ssh/enable' : '/api/system/ssh/disable', {method:'POST'});
+    const d = await r.json();
+    document.getElementById('sshStatus').innerHTML =
+      `<div class="status-box ${d.ok ? 'status-ok' : 'status-err'} mt-2">${d.ok ? (on ? '✓ SSH enabled' : '✓ SSH disabled') : '✗ ' + (d.error||'Failed')}</div>`;
+  } catch(e) {}
+}
+
+async function loadSSHState() {
+  try {
+    const r = await fetch('/api/system/ssh/status');
+    const d = await r.json();
+    document.getElementById('sshToggle').checked = d.active || d.enabled;
+  } catch(e) {}
+}
+
+// Auto-scan on load
+window.addEventListener('DOMContentLoaded', () => {
+  loadSSHState();
+  startScan();
+});
+</script>
+</body>
+</html>
