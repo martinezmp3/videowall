@@ -848,6 +848,110 @@ def wifi_scan():
 def wifi_scan_status():
     return jsonify(_wifi_scan_state)
 
+_wifi_connect_status: dict = {'phase': 'idle', 'ip': None, 'error': None}
+_wifi_connect_lock = threading.Lock()
+
+def _get_wifi_phy():
+    try:
+        out = subprocess.check_output(['iw','dev', WIFI_IFACE,'info'],
+                                      text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            if 'wiphy' in line:
+                return 'phy' + line.split('wiphy')[-1].strip()
+    except Exception:
+        pass
+    return 'phy0'
+
+def _test_wifi_creds(ssid, pwd):
+    """Test WPA password on a virtual interface without touching the AP.
+    Returns True (correct), False (wrong password), or None (inconclusive/open)."""
+    if not shutil.which('wpa_supplicant') or not shutil.which('iw'):
+        return None
+    vif = 'vwtest0'
+    conf = '/tmp/vw_wpa_test.conf'
+    proc = None
+    try:
+        subprocess.run(['iw', 'phy', _get_wifi_phy(), 'interface', 'add', vif, 'type', 'managed'],
+                       check=True, timeout=6, capture_output=True)
+        subprocess.run(['ip', 'link', 'set', vif, 'up'], timeout=5, capture_output=True)
+        with open(conf, 'w') as f:
+            f.write(f'ctrl_interface=/tmp/wpa_vwtest\nnetwork={{\n ssid="{ssid}"\n psk="{pwd}"\n key_mgmt=WPA-PSK\n}}\n')
+        proc = subprocess.Popen(['wpa_supplicant', '-i', vif, '-c', conf],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        import select as _sel
+        start = _time.time()
+        while _time.time() - start < 12:
+            if _sel.select([proc.stdout], [], [], 0.3)[0]:
+                line = proc.stdout.readline()
+                app.logger.debug(f'wpa_test: {line.rstrip()}')
+                if 'CTRL-EVENT-CONNECTED' in line or 'Key negotiation completed' in line:
+                    return True
+                if ('CTRL-EVENT-DISCONNECTED' in line or '4-Way Handshake failed' in line or
+                        'CTRL-EVENT-AUTH-REJECT' in line or 'pre-shared key may be incorrect' in line or
+                        'reason=2' in line or 'reason=15' in line):
+                    return False
+        return None  # timeout / inconclusive
+    except Exception as e:
+        app.logger.warning(f'wpa_test error: {e}')
+        return None
+    finally:
+        if proc:
+            try: proc.kill()
+            except Exception: pass
+        subprocess.run(['iw', 'dev', vif, 'del'], capture_output=True, timeout=5)
+        try: os.remove(conf)
+        except Exception: pass
+
+def _do_connect_bg(ssid, pw):
+    global _wifi_connect_status
+    def _set(phase, ip=None, error=None):
+        with _wifi_connect_lock:
+            _wifi_connect_status = {'phase': phase, 'ip': ip, 'error': error}
+
+    # Phase 1: test credentials while AP is still up
+    _set('testing')
+    result = _test_wifi_creds(ssid, pw)
+    if result is False:
+        _set('auth_failed', error='Wrong password — check and try again')
+        return
+
+    # Phase 2: real connect (tears down AP)
+    _set('connecting')
+    try:
+        cfg = load_config(); cfg['setup_mode'] = False; save_config(cfg)
+    except Exception:
+        pass
+    subprocess.run(['nmcli','con','down',   AP_CON], capture_output=True, timeout=10)
+    subprocess.run(['nmcli','con','delete', AP_CON], capture_output=True, timeout=10)
+    _time.sleep(2)
+    subprocess.run(['nmcli','dev','wifi','rescan','ifname', WIFI_IFACE],
+                   timeout=8, check=False, capture_output=True)
+    _time.sleep(3)
+    subprocess.run(['nmcli','con','delete', ssid], capture_output=True, timeout=5)
+    cmd = ['nmcli','dev','wifi','connect', ssid, 'ifname', WIFI_IFACE]
+    if pw: cmd += ['password', pw]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
+        if r.returncode != 0:
+            _set('failed', error=(r.stdout or r.stderr or 'Connection failed').strip())
+            return
+    except subprocess.TimeoutExpired:
+        _set('failed', error='Connection timed out')
+        return
+    except Exception as e:
+        _set('failed', error=str(e))
+        return
+
+    # Phase 3: wait for DHCP
+    _set('waiting_ip')
+    for _ in range(15):
+        _time.sleep(2)
+        ip = _iface_ip(WIFI_IFACE)
+        if ip:
+            _set('done', ip=ip)
+            return
+    _set('done', ip=None)  # connected but no IP yet
+
 @app.route('/api/network/wifi/connect', methods=['POST'])
 @login_required
 def wifi_connect():
@@ -858,40 +962,14 @@ def wifi_connect():
     if not ssid:
         return jsonify({'ok': False, 'msg': 'SSID required'})
 
-    # When AP is active the client is connected through the hotspot.
-    # We must respond BEFORE tearing down the AP, otherwise the TCP connection
-    # drops before Flask sends the response and the browser sees "Request failed".
-    # Background thread handles the actual AP teardown + WiFi connect.
     if _setup_ap_active():
-        def _connect_bg():
-            _time.sleep(1)  # grace period — lets the HTTP response reach the browser
-            # Turn off setup mode BEFORE stopping the AP so the supervisor
-            # doesn't immediately restart the hotspot when we bring it down
-            try:
-                cfg = load_config()
-                cfg['setup_mode'] = False
-                save_config(cfg)
-            except Exception:
-                pass
-            subprocess.run(['nmcli','con','down',   AP_CON], capture_output=True, timeout=10)
-            subprocess.run(['nmcli','con','delete', AP_CON], capture_output=True, timeout=10)
-            _time.sleep(2)
-            subprocess.run(['nmcli','dev','wifi','rescan','ifname', WIFI_IFACE],
-                           timeout=8, check=False, capture_output=True)
-            _time.sleep(4)
-            subprocess.run(['nmcli','con','delete', ssid], capture_output=True, timeout=5)
-            cmd = ['nmcli','dev','wifi','connect', ssid, 'ifname', WIFI_IFACE]
-            if pw: cmd += ['password', pw]
-            try:
-                subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            except Exception:
-                pass
-        threading.Thread(target=_connect_bg, daemon=True).start()
-        return jsonify({'ok': True, 'ap_stopped': True, 'connecting': True,
-                        'ssid': ssid,
-                        'msg': f'VideoWall is connecting to "{ssid}". The hotspot will stop shortly.'})
+        # Async path: test creds on virtual interface first, then connect
+        with _wifi_connect_lock:
+            _wifi_connect_status['phase'] = 'starting'
+        threading.Thread(target=_do_connect_bg, args=(ssid, pw), daemon=True).start()
+        return jsonify({'ok': True, 'async': True, 'ssid': ssid})
 
-    # Synchronous path — not on AP, no connectivity loss expected
+    # Synchronous path — not on AP
     try:
         cfg = load_config(); cfg['setup_mode'] = False; save_config(cfg)
     except Exception:
@@ -901,17 +979,21 @@ def wifi_connect():
     if pw: cmd += ['password', pw]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        ok = r.returncode == 0
-        if ok:
-            new_ip = _iface_ip(WIFI_IFACE) or 'unknown'
-            return jsonify({'ok': True, 'ap_stopped': False,
-                            'msg': f'Connected to "{ssid}". VideoWall IP: {new_ip}',
-                            'new_ip': new_ip})
+        if r.returncode == 0:
+            new_ip = _iface_ip(WIFI_IFACE) or ''
+            return jsonify({'ok': True, 'new_ip': new_ip,
+                            'msg': f'Connected to "{ssid}"' + (f' — IP: {new_ip}' if new_ip else '')})
         return jsonify({'ok': False, 'msg': (r.stdout or r.stderr).strip()})
     except subprocess.TimeoutExpired:
         return jsonify({'ok': False, 'msg': 'Connection timed out (30 s)'})
     except Exception as e:
         return jsonify({'ok': False, 'msg': str(e)})
+
+@app.route('/api/network/wifi/connect_status', methods=['GET'])
+@login_required
+def wifi_connect_status():
+    with _wifi_connect_lock:
+        return jsonify(_wifi_connect_status)
 
 @app.route('/api/network/wifi/disconnect', methods=['POST'])
 @login_required

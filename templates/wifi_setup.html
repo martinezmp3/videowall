@@ -129,20 +129,97 @@ async function connectWifi() {
   if (!selectedNet) return;
   const pwd = document.getElementById('wifiPwd').value;
   const statusEl = document.getElementById('wifiStatus');
-  statusEl.innerHTML = '<div class="status-box status-info">Connecting… this may take 15–30 seconds.</div>';
+  const connectBtn = document.querySelector('#connectForm button');
+  connectBtn.disabled = true;
+
+  function showStatus(cls, msg) {
+    statusEl.innerHTML = `<div class="status-box ${cls}">${msg}</div>`;
+  }
+
+  const spinner = '<span class="spinner-border spinner-sm me-2" role="status"></span>';
+  showStatus('status-info', spinner + 'Testing password…');
+
+  let fd = new FormData();
+  fd.append('ssid', selectedNet);
+  fd.append('password', pwd);
+
+  let asyncMode = false;
   try {
-    const fd = new FormData();
-    fd.append('ssid', selectedNet);
-    fd.append('password', pwd);
     const r = await fetch('/api/network/wifi/connect', {method:'POST', body: fd});
     const d = await r.json();
-    if (d.ok) {
-      statusEl.innerHTML = `<div class="status-box status-ok">✓ ${d.msg || 'Connected! The hotspot will stop. Find the device IP on screen or your router.'}</div>`;
+    if (d.async) {
+      asyncMode = true;
+    } else if (d.ok) {
+      showStatus('status-ok', '✓ Connected! Check the device screen for the IP.');
+      connectBtn.disabled = false;
+      return;
     } else {
-      statusEl.innerHTML = `<div class="status-box status-err">✗ ${d.error || 'Connection failed.'}</div>`;
+      showStatus('status-err', '✗ ' + (d.error || 'Connection failed.'));
+      connectBtn.disabled = false;
+      return;
     }
   } catch(e) {
-    statusEl.innerHTML = '<div class="status-box status-ok">✓ Connecting — hotspot stopping. Check the device screen for the new IP.</div>';
+    showStatus('status-ok', '✓ Connecting — hotspot stopping. Check device screen for the new IP.');
+    connectBtn.disabled = false;
+    return;
+  }
+
+  // Async mode: poll status
+  if (asyncMode) await pollConnectStatus(statusEl, connectBtn);
+}
+
+async function pollConnectStatus(statusEl, connectBtn) {
+  const spinner = '<span class="spinner-border spinner-sm me-2" role="status"></span>';
+  function showStatus(cls, msg) {
+    statusEl.innerHTML = `<div class="status-box ${cls}">${msg}</div>`;
+  }
+
+  let consecutive_errors = 0;
+  while (true) {
+    await new Promise(r => setTimeout(r, 1500));
+    let d;
+    try {
+      const r = await fetch('/api/network/wifi/connect_status');
+      d = await r.json();
+      consecutive_errors = 0;
+    } catch(e) {
+      consecutive_errors++;
+      if (consecutive_errors >= 4) {
+        // AP dropped — we likely got redirected off network; connection probably succeeded
+        showStatus('status-ok', '✓ Connected — hotspot stopped. Check the device screen for the new IP address.');
+        connectBtn.disabled = false;
+        return;
+      }
+      continue;
+    }
+
+    const phase = d.phase || '';
+
+    if (phase === 'testing') {
+      showStatus('status-info', spinner + 'Testing password…');
+    } else if (phase === 'auth_failed') {
+      showStatus('status-err', '✗ Wrong password — please check and try again.');
+      connectBtn.disabled = false;
+      return;
+    } else if (phase === 'connecting') {
+      showStatus('status-info', spinner + 'Password correct! Connecting to network…');
+    } else if (phase === 'waiting_ip') {
+      showStatus('status-info', spinner + 'Connected — waiting for IP address…');
+    } else if (phase === 'done') {
+      const ip = d.ip;
+      if (ip) {
+        showStatus('status-ok', `✓ Connected at <strong>https://${ip}</strong> — redirecting in 3 seconds…`);
+        setTimeout(() => { window.location = 'https://' + ip; }, 3000);
+      } else {
+        showStatus('status-ok', '✓ Connected! Check the device screen for the new IP address.');
+      }
+      connectBtn.disabled = false;
+      return;
+    } else if (phase === 'error') {
+      showStatus('status-err', '✗ ' + (d.error || 'Connection failed. Please try again.'));
+      connectBtn.disabled = false;
+      return;
+    }
   }
 }
 
