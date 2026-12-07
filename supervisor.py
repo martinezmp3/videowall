@@ -162,10 +162,11 @@ def launch_mpv(cam, pos):
         "--scale=bilinear","--dscale=bilinear","--cscale=bilinear",
         "--no-audio","--vd-lavc-threads=2",
         "--profile=low-latency","--rtsp-transport=tcp",
+        "--network-timeout=10",  # a stalled stream makes mpv exit; _restart_dead reconnects it
         "--demuxer-readahead-secs=0.5","--cache=no",
         f"--title={cam['name']}","--ontop","--really-quiet",
     ] + fill_flags
-    env = {**os.environ,"DISPLAY":":0","LIBVA_DRIVER_NAME":"iHD"}
+    env = {**os.environ,"DISPLAY":":0","LIBVA_DRIVER_NAME":os.environ.get("LIBVA_DRIVER_NAME","iHD")}
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     log.info(f"MPV: {cam['name']} @ {geo} PID={proc.pid}")
     return proc
@@ -308,18 +309,25 @@ class MonitorManager:
             return  # Same cameras+layout already on screen — skip kill/restart
         self._active_step_sig = sig
         self._kill_all()
-        cams = [self.cam_index[cid] for cid in step.get('cameras',[]) if cid in self.cam_index]
-        layout = step.get('layout', max(1, len(cams)))
-        positions = grid_positions(self.geo, layout, len(cams))
-        self.procs = [launch_mpv(cam, positions[i]) for i,cam in enumerate(cams[:len(positions)])]
+        self._slots = self._step_slots(step)
+        self.procs = [launch_mpv(cam, pos) for cam, pos in self._slots]
+
+    def _step_slots(self, step):
+        """(camera, position) for every filled tile. A slot whose id is empty or
+        unknown stays empty: the cameras after it keep their own grid position."""
+        ids = step.get('cameras', []) or []
+        layout = step.get('layout', max(1, len(ids)))
+        positions = grid_positions(self.geo, layout, len(ids))
+        return [(self.cam_index[cid], positions[i])
+                for i, cid in enumerate(ids[:len(positions)]) if cid in self.cam_index]
 
     def _restart_dead(self, step):
-        cams = [self.cam_index[cid] for cid in step.get('cameras',[]) if cid in self.cam_index]
-        positions = grid_positions(self.geo, step.get('layout', max(1,len(cams))), len(cams))
+        slots = getattr(self, '_slots', None) or self._step_slots(step)
         for i,proc in enumerate(self.procs):
-            if proc.poll() is not None and i < len(cams) and i < len(positions):
-                log.warning(f"Restarting: {cams[i]['name']}")
-                self.procs[i] = launch_mpv(cams[i], positions[i])
+            if proc.poll() is not None and i < len(slots):
+                cam, pos = slots[i]
+                log.warning(f"Restarting: {cam['name']}")
+                self.procs[i] = launch_mpv(cam, pos)
 
     def _update_state(self, pl_name, step, total):
         mon_id = str(self.config.get('id',1))
@@ -411,7 +419,12 @@ def watchdog(config):
             cfg = load_config()
             apply_log_level(cfg)
             log.debug(f"Watchdog tick — checking {len(cfg.get('cameras',[]))} cameras")
+            # Only probe cameras that are on a playlist: each probe is an extra
+            # RTSP session on the recorder that is also feeding the live tiles.
+            used = {cid for pl in cfg.get('playlists',[]) for st in pl.get('rotation',[]) for cid in st.get('cameras',[])}
             for cam in cfg.get('cameras',[]):
+                if cam['id'] not in used:
+                    continue
                 url = cam_url(cam)
                 log.debug(f"Health check: {cam['name']} → {url}")
                 alive = check_stream(url)

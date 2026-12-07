@@ -82,7 +82,7 @@ def login():
     if request.method == 'POST':
         cfg = load_config()
         if hash_pw(request.form.get('password','')) == cfg.get('system',{}).get('admin_password_hash',''):
-            session['logged_in'] = True; return redirect(url_for('dashboard'))
+            session['logged_in'] = True; return redirect(url_for('layout_page'))
         flash('Invalid password')
     return render_template('login.html')
 
@@ -120,6 +120,15 @@ def reload_display():
 
 
 @app.route('/')
+@login_required
+def layout_page():
+    """Landing page: drag-and-drop layout editor."""
+    client_ip = request.remote_addr or ''
+    if client_ip.startswith('10.42.'):
+        return redirect('/wifi-setup')
+    return render_template('layout.html', hostname=socket.gethostname())
+
+@app.route('/dashboard')
 @login_required
 def dashboard():
     client_ip = request.remote_addr or ''
@@ -1923,6 +1932,161 @@ def discovery_add_unifi():
         save_config(cfg)
         reload_display()
     return jsonify({'ok': True, 'added': added})
+
+# ── Layout editor (drag and drop) ─────────────────────────
+LAYOUT_GRIDS = {1: (1, 1), 2: (2, 1), 4: (2, 2), 6: (3, 2), 9: (3, 3), 16: (4, 4)}
+_snap_job = {'running': False, 'done': 0, 'total': 0, 'started': 0}
+_snap_lock = threading.Lock()
+
+def _cam_group(cam):
+    """Recorder/host the camera comes from, without credentials."""
+    m = re.search(r'@([^:/?]+)', cam.get('url', '')) or re.search(r'://([^:/?@]+)', cam.get('url', ''))
+    return m.group(1) if m else ''
+
+def _snap_info(cam_id):
+    p = f"{SNAP_DIR}/{cam_id}.jpg"
+    try:
+        return f"/static/snapshots/{cam_id}.jpg?t={int(os.path.getmtime(p))}"
+    except OSError:
+        return ''
+
+def _layout_state():
+    cfg = load_config()
+    pls = {p['id']: p for p in cfg.get('playlists', []) or []}
+    try:
+        with open(STATE_FILE) as f: state = json.load(f)
+    except Exception: state = {}
+    mons = []
+    for m in cfg.get('monitors', []) or []:
+        pl = pls.get(m.get('default_playlist') or '')
+        steps = []
+        for st in (pl or {}).get('rotation', []) or []:
+            lay = st.get('layout', 4)
+            lay = int(lay) if str(lay).isdigit() else lay
+            steps.append({'name': st.get('name', ''), 'layout': lay,
+                          'editable': lay in LAYOUT_GRIDS,
+                          'cameras': [c or '' for c in (st.get('cameras', []) or [])]})
+        if not steps:
+            steps = [{'name': m.get('name', ''), 'layout': 4, 'editable': True, 'cameras': []}]
+        mons.append({'id': m['id'], 'name': m.get('name', f"Monitor {m['id']}"),
+                     'playlist': (pl or {}).get('name', ''), 'steps': steps,
+                     'active_step': (state.get(str(m['id'])) or {}).get('step_idx', 0)})
+    cams = [{'id': c['id'], 'name': c.get('name', c['id']), 'group': _cam_group(c),
+             'snap': _snap_info(c['id'])} for c in cfg.get('cameras', []) or []]
+    return {'monitors': mons, 'cameras': cams, 'grids': {str(k): v for k, v in LAYOUT_GRIDS.items()}}
+
+@app.route('/api/layout')
+@login_required
+def layout_get():
+    return jsonify(_layout_state())
+
+@app.route('/api/layout/save', methods=['POST'])
+@login_required
+def layout_save():
+    data = request.get_json(silent=True) or {}
+    cfg = load_config()
+    known = {c['id'] for c in cfg.get('cameras', []) or []}
+    pls = {p['id']: p for p in cfg.setdefault('playlists', [])}
+    mons = {m['id']: m for m in cfg.get('monitors', []) or []}
+    changed = False
+    for item in data.get('monitors', []):
+        mon = mons.get(item.get('id'))
+        if not mon:
+            return jsonify({'ok': False, 'msg': 'Unknown screen'}), 400
+        try:
+            layout = int(item.get('layout'))
+            step_idx = int(item.get('step', 0))
+        except (TypeError, ValueError):
+            return jsonify({'ok': False, 'msg': 'Bad layout'}), 400
+        if layout not in LAYOUT_GRIDS:
+            return jsonify({'ok': False, 'msg': 'Bad layout'}), 400
+        cols, rows = LAYOUT_GRIDS[layout]
+        slots = [(c if c in known else '') for c in (item.get('cameras') or [])][:cols * rows]
+        while slots and not slots[-1]:
+            slots.pop()
+        pl = pls.get(mon.get('default_playlist') or '')
+        if pl is None:
+            pl = {'id': f"pl_mon{mon['id']}", 'name': mon.get('name', f"Monitor {mon['id']}"), 'rotation': []}
+            cfg['playlists'].append(pl); pls[pl['id']] = pl
+            mon['default_playlist'] = pl['id']
+        rot = pl.setdefault('rotation', [])
+        if not rot:
+            rot.append({'name': mon.get('name', ''), 'cameras': [], 'layout': layout, 'duration': 0})
+        if not 0 <= step_idx < len(rot):
+            return jsonify({'ok': False, 'msg': 'Bad step'}), 400
+        st = rot[step_idx]
+        if st.get('cameras') != slots or st.get('layout') != layout:
+            st['cameras'] = slots; st['layout'] = layout; changed = True
+    if changed:
+        if cfg.get('cameras') and cfg.get('setup_mode'):
+            cfg.pop('setup_mode', None)
+        save_config(cfg)
+        reload_display()
+    return jsonify({'ok': True, 'changed': changed})
+
+def _snap_one(cam):
+    url = cam.get('substream') or cam.get('url')
+    out = f"{SNAP_DIR}/{cam['id']}.jpg"
+    tmp = f"{SNAP_DIR}/.{cam['id']}.tmp.jpg"
+    try:
+        r = subprocess.run(["ffmpeg", "-v", "quiet", "-y", "-rtsp_transport", "tcp", "-i", url,
+                            "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", tmp],
+                           capture_output=True, timeout=20)
+        if r.returncode == 0 and os.path.exists(tmp):
+            os.replace(tmp, out)
+    except Exception:
+        pass
+    finally:
+        try: os.remove(tmp)
+        except OSError: pass
+        with _snap_lock: _snap_job['done'] += 1
+
+def _snap_all(cams):
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(_snap_one, cams))
+    finally:
+        with _snap_lock: _snap_job['running'] = False
+
+@app.route('/api/layout/snapshots', methods=['GET', 'POST'])
+@login_required
+def layout_snapshots():
+    """POST starts a refresh of every camera thumbnail (skipped if one ran in the last
+    max_age seconds); GET reports progress and the current thumbnail URLs."""
+    import time as _time
+    if request.method == 'POST':
+        max_age = int(request.args.get('max_age', 0) or 0)
+        with _snap_lock:
+            fresh = _time.time() - _snap_job['started'] < max_age
+            if not _snap_job['running'] and not fresh:
+                cams = load_config().get('cameras', []) or []
+                _snap_job.update(running=True, done=0, total=len(cams), started=_time.time())
+                threading.Thread(target=_snap_all, args=(cams,), daemon=True).start()
+    with _snap_lock: job = dict(_snap_job)
+    snaps = {c['id']: _snap_info(c['id']) for c in load_config().get('cameras', []) or []}
+    return jsonify({'running': job['running'], 'done': job['done'], 'total': job['total'], 'snaps': snaps})
+
+@app.route('/api/layout/live')
+@login_required
+def layout_live():
+    """Small JPEG of what the TVs show right now."""
+    raw, out = '/tmp/vw_live_raw.jpg', '/tmp/vw_live.jpg'
+    env = {**os.environ, 'DISPLAY': ':0'}
+    try: os.remove(raw)
+    except FileNotFoundError: pass
+    try:
+        r = subprocess.run(['scrot', '-z', '-q', '80', raw], env=env, capture_output=True, timeout=10)
+        if r.returncode != 0 or not os.path.exists(raw):
+            return jsonify({'ok': False, 'msg': 'capture failed'}), 500
+        subprocess.run(['ffmpeg', '-v', 'quiet', '-y', '-i', raw, '-vf', 'scale=1600:-2', '-q:v', '5', out],
+                       capture_output=True, timeout=10)
+        resp = send_file(out if os.path.exists(out) else raw, mimetype='image/jpeg')
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+    except Exception as e:
+        return jsonify({'ok': False, 'msg': str(e)}), 500
+
 
 if __name__=='__main__':
     app.run(host='0.0.0.0', port=5000, debug=False)
