@@ -2067,6 +2067,13 @@ def layout_snapshots():
     snaps = {c['id']: _snap_info(c['id']) for c in load_config().get('cameras', []) or []}
     return jsonify({'running': job['running'], 'done': job['done'], 'total': job['total'], 'snaps': snaps})
 
+@app.route('/api/layout/reload', methods=['POST'])
+@login_required
+def layout_reload():
+    """Restart the players on the TVs with the saved layout (the "Reload TVs" button)."""
+    reload_display()
+    return jsonify({'ok': True})
+
 @app.route('/api/layout/live')
 @login_required
 def layout_live():

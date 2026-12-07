@@ -40,7 +40,7 @@ main{flex:1;display:flex;gap:.8rem;padding:.8rem;min-height:0}
 .noimg{color:var(--muted);font-size:.7rem;text-align:center;padding:.2rem}
 .live{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.6rem}
 .live img{width:100%;border-radius:6px;display:block;background:#000;min-height:60px}
-.livehead{display:flex;align-items:center;gap:.5rem;margin-bottom:.5rem;font-weight:600}
+.livehead{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;margin-bottom:.5rem;font-weight:600}
 .livehead span{margin-right:auto}
 .tray{width:330px;flex:none;background:var(--panel);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;min-height:0;max-height:calc(100dvh - 5.2rem);position:sticky;top:.8rem}
 .trayhead{padding:.5rem .6rem;border-bottom:1px solid var(--line);display:flex;gap:.4rem;align-items:center}
@@ -89,7 +89,8 @@ body.dragging{cursor:grabbing}
     <div class="live">
       <div class="livehead"><span>What the TVs show now</span>
         <button class="btn" id="liveauto">Auto refresh</button>
-        <button class="btn" id="livebtn">Refresh</button></div>
+        <button class="btn" id="livebtn">Refresh</button>
+        <button class="btn" id="reloadtv" title="Restart the picture on the TVs with the same cameras">Reload TVs</button></div>
       <img id="liveimg" alt="Current picture on the TVs">
     </div>
   </div>
@@ -324,6 +325,13 @@ $("undo").onclick = function(){ load(); };
 var liveTimer = null;
 function loadLive(){ $("liveimg").src = "/api/layout/live?t=" + Date.now(); }
 $("livebtn").onclick = loadLive;
+$("reloadtv").onclick = function(){
+  var btn = this; btn.disabled = true; btn.textContent = "Reloading…";
+  api("/api/layout/reload", {method:"POST"})
+    .then(function(){ toast("TVs are reloading. They come back in a few seconds."); setTimeout(loadLive, 9000); })
+    .catch(function(err){ toast("Could not reload: " + err.message, true); })
+    .then(function(){ setTimeout(function(){ btn.disabled = false; btn.textContent = "Reload TVs"; }, 9000); });
+};
 $("liveauto").onclick = function(){
   if (liveTimer) { clearInterval(liveTimer); liveTimer = null; this.classList.remove("on"); }
   else { liveTimer = setInterval(function(){ if (!document.hidden) loadLive(); }, 5000); this.classList.add("on"); loadLive(); }
