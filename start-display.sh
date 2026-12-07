@@ -1,6 +1,9 @@
 #!/bin/bash
 export DISPLAY=:0
+# Intel VA-API: iHD for Broadwell (5th gen) and newer, i965 for Haswell (4th gen) and older
 export LIBVA_DRIVER_NAME=iHD
+vainfo --display drm >/dev/null 2>&1 || export LIBVA_DRIVER_NAME=i965
+echo "VA-API driver: $LIBVA_DRIVER_NAME"
 export LIBVA_DRI3_DISABLE=1
 
 # ── Start Xorg and wait for it to be ready ────────────────────────────────────

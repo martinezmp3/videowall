@@ -31,7 +31,8 @@ PACKAGES=(
     feh scrot
     network-manager wpasupplicant dnsmasq-base iw
     nginx openssl
-    vainfo intel-media-va-driver libva-drm2 libva-x11-2
+    vainfo intel-media-va-driver i965-va-driver libva-drm2 libva-x11-2
+    wireguard-tools
     net-tools nmap fail2ban ufw
     openssh-server rfkill
     dpkg-dev gzip
@@ -281,10 +282,14 @@ d-i clock-setup/utc boolean true
 d-i time/zone string America/New_York
 d-i clock-setup/ntp boolean false
 
-# Disk — auto-select first non-removable disk, wipe it, single partition
-d-i partman/early_command string \\
-    DISK=\$(list-devices disk | head -1); \\
-    debconf-set partman-auto/disk "\$DISK"
+# Disk — vw-pickdisk.sh (in initrd): largest non-removable disk that is not the boot USB; wipe it
+d-i partman/early_command string sh /vw-pickdisk.sh
+d-i partman/unmount_active boolean true
+d-i partman-efi/non_efi_system boolean true
+d-i partman-partitioning/choose_label string gpt
+d-i partman-partitioning/default_label string gpt
+d-i hw-detect/load_firmware boolean false
+d-i grub-installer/force-efi-extra-removable boolean true
 d-i partman-auto/method string regular
 d-i partman-auto/choose_recipe select atomic
 d-i partman-partitioning/confirm_write_new_label boolean true
@@ -370,6 +375,7 @@ else
 fi
 
 cp "$BUILD_DIR/iso-work/preseed.cfg" "$INITRD_WORK/work/preseed.cfg"
+cp "$VIDEOWALL_DIR/build/vw-pickdisk.sh" "$INITRD_WORK/work/vw-pickdisk.sh"
 
 (cd "$INITRD_WORK/work" && find . | cpio --quiet -o -H newc | gzip -9 > /tmp/initrd-main.gz)
 

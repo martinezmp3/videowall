@@ -245,7 +245,7 @@ run_step 1 bash -c '
         feh scrot \
         network-manager wpasupplicant dnsmasq-base iw \
         nginx openssl \
-        vainfo intel-media-va-driver libva-drm2 libva-x11-2 \
+        vainfo intel-media-va-driver i965-va-driver libva-drm2 libva-x11-2 wireguard-tools \
         net-tools nmap fail2ban ufw \
         openssh-server rfkill \
         avahi-daemon libnss-mdns
@@ -278,10 +278,16 @@ run_step 4 bash -c '
     # mDNS — lets users reach this device at videowall.local on any network
     hostnamectl set-hostname videowall 2>/dev/null || true
     systemctl enable --now avahi-daemon 2>/dev/null || true
-    # Allow root SSH login with password (disabled by default in Debian 12)
-    sed -i "s/^#*PermitRootLogin.*/PermitRootLogin yes/" /etc/ssh/sshd_config
-    sed -i "s/^#*PasswordAuthentication.*/PasswordAuthentication yes/" /etc/ssh/sshd_config
-    systemctl disable --now ssh 2>/dev/null || true
+    # SSH: root by key only (key bundled at build time), passwords off
+    if [ -s /opt/videowall/build/authorized_keys ]; then
+        install -d -m 700 /root/.ssh
+        install -m 600 /opt/videowall/build/authorized_keys /root/.ssh/authorized_keys
+        sed -i "s/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/" /etc/ssh/sshd_config
+        sed -i "s/^#*PasswordAuthentication.*/PasswordAuthentication no/" /etc/ssh/sshd_config
+        systemctl enable --now ssh 2>/dev/null || true
+    else
+        systemctl disable --now ssh 2>/dev/null || true
+    fi
     systemctl daemon-reload
 '
 
