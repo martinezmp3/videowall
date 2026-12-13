@@ -40,8 +40,6 @@ main{flex:1;display:flex;gap:.8rem;padding:.8rem;min-height:0}
 .noimg{color:var(--muted);font-size:.7rem;text-align:center;padding:.2rem}
 .live{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.6rem}
 .live img{width:100%;border-radius:6px;display:block;background:#000;min-height:60px}
-.livehead{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;margin-bottom:.5rem;font-weight:600}
-.livehead span{margin-right:auto}
 .tray{width:330px;flex:none;background:var(--panel);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;min-height:0;max-height:calc(100dvh - 5.2rem);position:sticky;top:.8rem}
 .trayhead{padding:.5rem .6rem;border-bottom:1px solid var(--line);display:flex;gap:.4rem;align-items:center}
 .trayhead input{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--line);border-radius:6px;color:var(--text);padding:.4rem .5rem;font:inherit;font-size:.85rem;-webkit-user-select:text;user-select:text}
@@ -58,47 +56,77 @@ main{flex:1;display:flex;gap:.8rem;padding:.8rem;min-height:0}
 .toast{position:fixed;left:50%;bottom:1rem;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:.5rem .9rem;font-size:.85rem;z-index:60;display:none;max-width:90vw}
 .toast.err{border-color:var(--red)}
 .dirty{color:var(--amber);font-size:.8rem}
+.menuwrap{position:relative}
+.menu{position:absolute;right:0;top:calc(100% + 4px);background:var(--panel2);border:1px solid var(--line);border-radius:8px;min-width:190px;z-index:70;padding:.3rem;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+.menu a,.menu button{display:block;width:100%;text-align:left;background:none;border:none;border-radius:5px;padding:.6rem .7rem;font-size:.9rem;color:var(--text);text-decoration:none}
+.menu a:hover,.menu button:hover{background:var(--panel)}
+.menu hr{border:none;border-top:1px solid var(--line);margin:.25rem 0}
+.laysel{display:none;font-size:.85rem;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:.25rem .3rem}
+.live>summary{list-style:none;cursor:pointer;font-weight:600}
+.live>summary::-webkit-details-marker{display:none}
+.live>summary::before{content:"▸ ";color:var(--muted)}
+.live[open]>summary::before{content:"▾ "}
+.live[open]>summary{margin-bottom:.5rem}
+.liveopts{display:flex;gap:.5rem;margin-bottom:.5rem}
 body.dragging{cursor:grabbing}
 @media (max-width:820px),(pointer:coarse){
   html,body{height:auto}
-  main{flex-direction:column;padding:.5rem;gap:.5rem;padding-bottom:calc(150px + env(safe-area-inset-bottom))}
+  main{flex-direction:column}
   .tray{position:fixed;left:0;right:0;bottom:0;top:auto;width:auto;max-height:none;border-radius:10px 10px 0 0;border-bottom:none;z-index:20;padding-bottom:env(safe-area-inset-bottom)}
   .cams{display:flex;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;gap:.4rem;padding:.4rem;-webkit-overflow-scrolling:touch}
   .cams>.cam{flex:none;width:128px;height:72px;aspect-ratio:auto;touch-action:pan-x}
   .grp{display:none}
-  .trayhead{padding:.35rem .5rem}
-  .hint.desk{display:none}
+  .trayhead,.hint.touch,.hint.desk,.dirty,.brand b{display:none}
+  .top{flex-wrap:nowrap;padding:.35rem .5rem;gap:.35rem;position:sticky;top:0;z-index:30}
+  .brand small{margin-left:0;font-size:.95rem;color:var(--text);font-weight:600}
+  .btn{min-height:34px;padding:.3rem .6rem}
+  main{padding:.3rem;gap:.3rem;padding-bottom:calc(84px + env(safe-area-inset-bottom))}
+  .walls,.tvs{gap:.3rem}
+  .tv{padding:.3rem;border-radius:8px}
+  .tvhead{margin-bottom:.3rem;flex-wrap:nowrap}
+  .lay{display:none}
+  .laysel{display:block}
+  .live{padding:.5rem .6rem;border-radius:8px}
+  .cams{padding:.3rem}
+  .cams>.cam{width:112px;height:63px}
 }
 @media (min-width:821px) and (pointer:fine){.hint.touch{display:none}}
 </style>
 </head>
 <body>
 <div class="top">
-  <div class="brand">VideoWall<small>{{ hostname }}</small></div>
+  <div class="brand"><b>VideoWall</b><small>{{ hostname }}</small></div>
   <span class="dirty" id="dirty" hidden>Unsaved changes</span>
-  <button class="btn" id="undo" hidden>Undo changes</button>
+  <button class="btn" id="undo" hidden>Undo</button>
   <button class="btn primary" id="apply" disabled>Apply to TVs</button>
-  <a class="btn" href="/dashboard">Status</a>
-  <a class="btn" href="/config">Settings</a>
-  <a class="btn" href="/logout">Logout</a>
+  <div class="menuwrap">
+    <button class="btn" id="menubtn" aria-label="Menu" aria-expanded="false">☰</button>
+    <div class="menu" id="menu" hidden>
+      <button id="reloadtv">Reload TVs</button>
+      <button id="snapbtn">Refresh camera pictures</button>
+      <hr>
+      <a href="/dashboard">Status</a>
+      <a href="/config">Settings</a>
+      <a href="/logout">Logout</a>
+    </div>
+  </div>
 </div>
 <main>
   <div class="walls">
     <div class="hint desk">Drag a camera onto a TV tile. Drag one tile onto another to swap them. Then press “Apply to TVs”.</div>
     <div class="hint touch">Drag a camera up onto a tile, or tap a camera and then tap a tile. Then press “Apply to TVs”.</div>
     <div class="tvs" id="tvs"></div>
-    <div class="live">
-      <div class="livehead"><span>What the TVs show now</span>
-        <button class="btn" id="liveauto">Auto refresh</button>
+    <details class="live" id="live">
+      <summary>What the TVs show now</summary>
+      <div class="liveopts">
         <button class="btn" id="livebtn">Refresh</button>
-        <button class="btn" id="reloadtv" title="Restart the picture on the TVs with the same cameras">Reload TVs</button></div>
+        <button class="btn" id="liveauto">Auto refresh</button></div>
       <img id="liveimg" alt="Current picture on the TVs">
-    </div>
+    </details>
   </div>
   <div class="tray" id="tray">
     <div class="trayhead">
       <input id="q" type="search" placeholder="Search cameras" autocomplete="off">
-      <button class="btn" id="snapbtn" title="Refresh camera pictures">↻</button>
     </div>
     <div class="cams" id="cams"></div>
   </div>
@@ -170,6 +198,12 @@ function render(){
         lay.appendChild(b);
       });
       head.appendChild(lay);
+      var ls = document.createElement("select"); ls.className = "laysel"; ls.setAttribute("aria-label", "Cameras on " + m.name);
+      Object.keys(S.grids).map(Number).sort(function(a,b){return a-b;}).forEach(function(n){
+        var o = document.createElement("option"); o.value = n; o.textContent = n + (n === 1 ? " camera" : " cameras"); if (n === st.layout) o.selected = true; ls.appendChild(o);
+      });
+      ls.onchange = function(){ setLayout(m, +ls.value); if (cur(m).layout !== +ls.value) ls.value = cur(m).layout; };
+      head.appendChild(ls);
     }
     tv.appendChild(head);
     if (!st.editable) {
@@ -321,17 +355,20 @@ $("apply").onclick = function(){
     .then(function(){ btn.textContent = "Apply to TVs"; refreshDirty(); });
 };
 $("undo").onclick = function(){ load(); };
+function closeMenu(){ $("menu").hidden = true; $("menubtn").setAttribute("aria-expanded", "false"); }
+$("menubtn").onclick = function(e){ e.stopPropagation(); var m = $("menu"); m.hidden = !m.hidden; this.setAttribute("aria-expanded", String(!m.hidden)); };
+document.addEventListener("pointerdown", function(e){ if (!e.target.closest(".menuwrap")) closeMenu(); }, true);
+$("menu").addEventListener("click", function(e){ if (e.target.closest("button,a")) closeMenu(); });
 
 // ── Live picture and thumbnails ──────────────────────────────────────────────
 var liveTimer = null;
-function loadLive(){ $("liveimg").src = "/api/layout/live?t=" + Date.now(); }
+function loadLive(){ if ($("live").open) $("liveimg").src = "/api/layout/live?t=" + Date.now(); }
+$("live").addEventListener("toggle", function(){ if (this.open) loadLive(); });
 $("livebtn").onclick = loadLive;
 $("reloadtv").onclick = function(){
-  var btn = this; btn.disabled = true; btn.textContent = "Reloading…";
   api("/api/layout/reload", {method:"POST"})
     .then(function(){ toast("TVs are reloading. They come back in a few seconds."); setTimeout(loadLive, 9000); })
-    .catch(function(err){ toast("Could not reload: " + err.message, true); })
-    .then(function(){ setTimeout(function(){ btn.disabled = false; btn.textContent = "Reload TVs"; }, 9000); });
+    .catch(function(err){ toast("Could not reload: " + err.message, true); });
 };
 $("liveauto").onclick = function(){
   if (liveTimer) { clearInterval(liveTimer); liveTimer = null; this.classList.remove("on"); }
@@ -358,6 +395,7 @@ function load(){
     picked = null; saved = snapshot(); render();
   }).catch(function(err){ toast("Could not load: " + err.message, true); });
 }
+if (window.matchMedia("(min-width:821px) and (pointer:fine)").matches) $("live").open = true;
 load().then(function(){ loadLive(); refreshSnaps(600); });
 })();
 </script>
