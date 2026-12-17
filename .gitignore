@@ -12,3 +12,4 @@ state.json
 supervisor.py.bak
 cameras.db*
 helper.json*
+build/authorized_keys
