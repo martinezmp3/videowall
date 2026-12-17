@@ -44,8 +44,12 @@ def build_cam_index(config):
 def build_playlist_index(config):
     return {p['id']: p for p in config.get('playlists', [])}
 
+# Cameras whose sub stream is dead while the main stream works (kept by the
+# watchdog). Their tile plays the main stream until the sub stream is back.
+main_fallback = set()
+
 def cam_url(cam):
-    if cam.get('use_substream') and cam.get('substream'):
+    if cam.get('use_substream') and cam.get('substream') and cam.get('id') not in main_fallback:
         return cam['substream']
     return cam['url']
 
@@ -164,10 +168,12 @@ def launch_mpv(cam, pos):
         "--profile=low-latency","--rtsp-transport=tcp",
         "--network-timeout=10",  # a stalled stream makes mpv exit; _restart_dead reconnects it
         "--demuxer-readahead-secs=0.5","--cache=no",
+        "--untimed",  # show frames as they arrive; otherwise camera clock jumps build up delay and bursts
         f"--title={cam['name']}","--ontop","--really-quiet",
     ] + fill_flags
     env = {**os.environ,"DISPLAY":":0","LIBVA_DRIVER_NAME":os.environ.get("LIBVA_DRIVER_NAME","iHD")}
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    proc.vw_url = url
     log.info(f"MPV: {cam['name']} @ {geo} PID={proc.pid}")
     return proc
 
@@ -185,7 +191,7 @@ def send_alert(config, subject, body):
     except Exception as e:
         log.error(f"Email failed: {e}")
 
-def check_stream(url, timeout=8):
+def check_stream(url, timeout=20):
     try:
         r = subprocess.run(
             ["ffprobe","-v","quiet","-rtsp_transport","tcp","-i",url,
@@ -324,8 +330,16 @@ class MonitorManager:
     def _restart_dead(self, step):
         slots = getattr(self, '_slots', None) or self._step_slots(step)
         for i,proc in enumerate(self.procs):
-            if proc.poll() is not None and i < len(slots):
-                cam, pos = slots[i]
+            if i >= len(slots):
+                continue
+            cam, pos = slots[i]
+            if proc.poll() is None and proc.vw_url != cam_url(cam):
+                log.info(f"Switching {cam['name']} to its {'main' if cam['id'] in main_fallback else 'sub'} stream")
+                proc.terminate()
+                try: proc.wait(timeout=3)
+                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                self.procs[i] = launch_mpv(cam, pos)
+            elif proc.poll() is not None:
                 log.warning(f"Restarting: {cam['name']}")
                 self.procs[i] = launch_mpv(cam, pos)
 
@@ -413,6 +427,7 @@ class MonitorManager:
 def watchdog(config):
     interval = config.get('system',{}).get('watchdog_interval', 30)
     dead = set()
+    fails = {}   # consecutive failed checks per camera
     while True:
         time.sleep(interval)
         try:
@@ -425,14 +440,30 @@ def watchdog(config):
             for cam in cfg.get('cameras',[]):
                 if cam['id'] not in used:
                     continue
-                url = cam_url(cam)
-                log.debug(f"Health check: {cam['name']} → {url}")
-                alive = check_stream(url)
+                cid = cam['id']
+                has_sub = bool(cam.get('use_substream') and cam.get('substream'))
+                log.debug(f"Health check: {cam['name']}")
+                alive = check_stream(cam['substream'] if has_sub else cam['url'])
+                if alive:
+                    fails[cid] = 0
+                    main_fallback.discard(cid)
+                else:
+                    fails[cid] = fails.get(cid, 0) + 1
+                    if fails[cid] < 2:
+                        continue  # one slow answer is not an outage
+                    if has_sub:
+                        if check_stream(cam['url']):
+                            alive = True
+                            if cid not in main_fallback:
+                                log.warning(f"Sub stream dead, using main stream: {cam['name']}")
+                                main_fallback.add(cid)
+                        else:
+                            main_fallback.discard(cid)
                 if not alive and cam['id'] not in dead:
                     dead.add(cam['id'])
                     log.warning(f"DOWN: {cam['name']}")
                     send_alert(cfg, f"Stream Down: {cam['name']}",
-                               f"Camera '{cam['name']}' at {url} is not responding.\nHost: {socket.gethostname()}")
+                               f"Camera '{cam['name']}' is not responding.\nHost: {socket.gethostname()}")
                 elif alive and cam['id'] in dead:
                     dead.discard(cam['id'])
                     log.info(f"RECOVERED: {cam['name']}")

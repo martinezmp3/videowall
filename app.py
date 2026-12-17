@@ -2025,15 +2025,20 @@ def layout_save():
     return jsonify({'ok': True, 'changed': changed})
 
 def _snap_one(cam):
-    url = cam.get('substream') or cam.get('url')
+    """Thumbnail from the sub stream, or from the main stream if the sub stream is dead."""
     out = f"{SNAP_DIR}/{cam['id']}.jpg"
     tmp = f"{SNAP_DIR}/.{cam['id']}.tmp.jpg"
     try:
-        r = subprocess.run(["ffmpeg", "-v", "quiet", "-y", "-rtsp_transport", "tcp", "-i", url,
-                            "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", tmp],
-                           capture_output=True, timeout=20)
-        if r.returncode == 0 and os.path.exists(tmp):
-            os.replace(tmp, out)
+        for url in dict.fromkeys(u for u in (cam.get('substream'), cam.get('url')) if u):
+            try:
+                r = subprocess.run(["ffmpeg", "-v", "quiet", "-y", "-rtsp_transport", "tcp", "-i", url,
+                                    "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", tmp],
+                                   capture_output=True, timeout=20)
+            except subprocess.TimeoutExpired:
+                continue
+            if r.returncode == 0 and os.path.exists(tmp):
+                os.replace(tmp, out)
+                break
     except Exception:
         pass
     finally:
