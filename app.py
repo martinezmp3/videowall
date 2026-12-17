@@ -2103,7 +2103,7 @@ def layout_live():
 
 # ── Camera helper (cameras.db, /cameras) ──────────────────
 import camhelper
-camhelper.register(app, login_required)
+camhelper.register(app, login_required, load_config, save_config)
 
 if __name__=='__main__':
     camhelper.start()

@@ -2,7 +2,8 @@
 """Camera helper: one database of cameras, recorder channels and switch ports.
 
 Runs as background threads inside the web admin when it is switched on in the
-Cameras page. Read-only towards the network: it never restarts anything.
+Cameras page. It only reads, except when a person presses Restart camera or
+Add to video wall.
 
   cameras.db    what was found, plus history (SQLite)
   helper.json   settings and secrets, mode 600, never sent to the browser
@@ -12,7 +13,7 @@ import urllib.error, urllib.parse, urllib.request
 import ipaddress
 from concurrent.futures import ThreadPoolExecutor
 import yaml
-from flask import Blueprint, jsonify, render_template, request
+from flask import Blueprint, Response, jsonify, render_template, request
 
 BASE = os.environ.get("VW_DIR", "/opt/videowall")
 DB_PATH = f"{BASE}/cameras.db"
@@ -46,6 +47,9 @@ CREATE TABLE IF NOT EXISTS ports(
   sw_mac TEXT, idx INTEGER, name TEXT, up INTEGER, speed INTEGER, poe INTEGER, poe_on INTEGER, poe_w REAL,
   rx INTEGER, tx INTEGER, rx_bps INTEGER, tx_bps INTEGER, last_rx REAL, last_mac TEXT, uplink INTEGER, macs INTEGER DEFAULT 0,
   updated REAL, PRIMARY KEY(sw_mac,idx));
+CREATE TABLE IF NOT EXISTS recorders(
+  rec TEXT PRIMARY KEY, ok INTEGER, fails INTEGER DEFAULT 0, err TEXT DEFAULT '', model TEXT DEFAULT '', firmware TEXT DEFAULT '',
+  clock_off REAL, disks TEXT DEFAULT '[]', feed INTEGER DEFAULT 0, checked REAL);
 CREATE TABLE IF NOT EXISTS history(ts REAL, device_id INTEGER, kind TEXT, text TEXT);
 CREATE INDEX IF NOT EXISTS history_dev ON history(device_id, ts);
 """
@@ -54,7 +58,7 @@ _db_lock = threading.RLock()
 _set_lock = threading.Lock()
 _wake = threading.Event()
 _jobs = {"scan": False, "quality": False, "logins": False}
-_status = {"unifi": "", "unifi_ok": None, "recorders": {}, "last_poll": 0, "last_scan": 0,
+_status = {"unifi": "", "unifi_ok": None, "protect": "", "protect_ok": None, "recorders": {}, "last_poll": 0, "last_scan": 0,
            "last_quality": 0, "busy": "", "error": ""}
 
 
@@ -83,10 +87,15 @@ def init_db():
     with Db() as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
+        for table, col, kind in (("channels", "state", "TEXT DEFAULT ''"), ("devices", "protect_id", "TEXT DEFAULT ''"),
+                                 ("devices", "protect_state", "TEXT DEFAULT ''"), ("devices", "wifi", "TEXT DEFAULT ''")):
+            if col not in [r["name"] for r in c.execute(f"PRAGMA table_info({table})")]:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
     os.chmod(DB_PATH, 0o600)
 
 
 DEFAULTS = {"enabled": False, "unifi_host": "", "unifi_site": "default", "unifi_key": "", "unifi_key_set": 0,
+            "protect_key": "", "protect_key_set": 0, "access_key": "", "access_key_set": 0,
             "cam_user": "admin", "cam_pw": ["", "", ""], "subnets": "", "salt": ""}
 
 
@@ -241,6 +250,113 @@ def poll_recorder(host, cred):
         c.execute("DELETE FROM channels WHERE rec=? AND updated<?", (host, now - 86400))
 
 
+def dahua_post(host, cred, path, body):
+    pm = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+    pm.add_password(None, f"http://{host}/", *cred)
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPDigestAuthHandler(pm))
+    req = urllib.request.Request(f"http://{host}/cgi-bin/{path}", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    with op.open(req, timeout=15) as r:
+        return json.loads(r.read())
+
+
+def parse_disks(text):
+    """[{name, ok, total}] from getDeviceAllInfo. A full disk is normal: recorders overwrite the oldest video."""
+    d = {}
+    for line in text.splitlines():
+        m = re.match(r"list\.info\[(\d+)\]\.(?:Detail\[\d+\]\.)?(Name|State|IsError|TotalBytes)=(.*)", line.strip())
+        if not m:
+            continue
+        x = d.setdefault(int(m.group(1)), {"name": "", "ok": True, "total": 0})
+        k, v = m.group(2), m.group(3).strip()
+        if k == "Name":
+            x["name"] = v
+        elif k == "State" and v != "Success":
+            x["ok"] = False
+        elif k == "IsError" and v == "true":
+            x["ok"] = False
+        elif k == "TotalBytes":
+            x["total"] += int(float(v))
+    return [d[k] for k in sorted(d)]
+
+
+def rec_set(c, host, **kv):
+    c.execute("INSERT OR IGNORE INTO recorders(rec) VALUES(?)", (host,))
+    for k, v in kv.items():
+        c.execute(f"UPDATE recorders SET {k}=? WHERE rec=?", (v, host))
+
+
+def rec_dev(c, host):
+    r = c.execute("SELECT id FROM devices WHERE ip=?", (host,)).fetchone()
+    return r["id"] if r else None
+
+
+def poll_rec_info(host, cred):
+    """Slow facts: model, firmware and disks."""
+    g = lambda p: dahua_get(host, cred, p)
+    model = re.search(r"type=(.*)", g("magicBox.cgi?action=getDeviceType"))
+    fw = re.search(r"version=([^,\r\n]*)", g("magicBox.cgi?action=getSoftwareVersion"))
+    disks = parse_disks(g("storageDevice.cgi?action=getDeviceAllInfo"))
+    with Db() as c:
+        old = c.execute("SELECT disks FROM recorders WHERE rec=?", (host,)).fetchone()
+        was = {x["name"]: x["ok"] for x in json.loads(old["disks"])} if old else {}
+        for x in disks:
+            if was.get(x["name"], True) != x["ok"]:
+                log(c, rec_dev(c, host), "disk", f"Disk {x['name']} {'is healthy again' if x['ok'] else 'reports an error'}")
+        for n in set(was) - {x["name"] for x in disks}:
+            log(c, rec_dev(c, host), "disk", f"Disk {n} is no longer reported")
+        rec_set(c, host, model=model.group(1).strip() if model else "", firmware=fw.group(1).strip() if fw else "", disks=json.dumps(disks))
+        c.execute("UPDATE devices SET model=?, firmware=? WHERE ip=? AND kind='recorder'",
+                  (model.group(1).strip() if model else "", fw.group(1).strip() if fw else "", host))
+
+
+def poll_rec_state(host, cred):
+    """Every minute: is each camera connected to the recorder, and is the recorder's clock right?"""
+    states = dahua_post(host, cred, "api/LogicDeviceManager/getCameraState", {"uniqueChannels": [-1]})["states"]
+    store_rec_state(host, {int(x["channel"]) + 1: x.get("connectionState", "") for x in states})
+    m = re.search(r"result=([\d\- :]+)", dahua_get(host, cred, "global.cgi?action=getCurrentTime"))
+    if m:
+        off = time.mktime(time.strptime(m.group(1).strip(), "%Y-%m-%d %H:%M:%S")) - time.time()
+        with Db() as c:
+            rec_set(c, host, clock_off=round(off))
+
+
+def store_rec_state(host, states):
+    with Db() as c:
+        for r in c.execute("SELECT ch,state,device_id FROM channels WHERE rec=?", (host,)).fetchall():
+            new = states.get(r["ch"], "")
+            if new and new != r["state"]:
+                c.execute("UPDATE channels SET state=? WHERE rec=? AND ch=?", (new, host, r["ch"]))
+                if r["state"]:
+                    up = new == "Connected"
+                    log(c, r["device_id"], "recup" if up else "recdrop",
+                        f"Recorder {host} {'reconnected to' if up else 'lost its connection to'} channel {r['ch']}")
+
+
+def note_recorder(host, err):
+    """Remember whether the recorder answered; three misses in a row count as down."""
+    with Db() as c:
+        c.execute("INSERT OR IGNORE INTO recorders(rec) VALUES(?)", (host,))
+        r = c.execute("SELECT * FROM recorders WHERE rec=?", (host,)).fetchone()
+        if not err:
+            if r["ok"] == 0:
+                log(c, rec_dev(c, host), "online", "Recorder answers again")
+            rec_set(c, host, ok=1, fails=0, err="", checked=time.time())
+        else:
+            f = r["fails"] + 1
+            rec_set(c, host, fails=f, err=err)
+            if f >= FAILS_TO_OFFLINE and r["ok"] != 0:
+                rec_set(c, host, ok=0)
+                log(c, rec_dev(c, host), "offline", f"Recorder problem: {err}")
+
+
+def why_failed(e):
+    if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+        return "It refuses the saved login"
+    if isinstance(e, OSError):
+        return "It does not answer"
+    return f"It gives an unexpected answer ({type(e).__name__})"
+
+
 def poll_videoloss(host, cred):
     text = dahua_get(host, cred, "eventManager.cgi?action=getEventIndexes&code=VideoLoss")
     lost = {int(x) + 1 for x in re.findall(r"channels\[\d+\]=(\d+)", text)}
@@ -260,6 +376,8 @@ def recorder_events(host):
         try:
             codes = ",".join(RECORDER_EVENTS)
             with dahua_open(host, cred, f"eventManager.cgi?action=attach&codes=[{codes}]&heartbeat=20", timeout=60) as r:
+                with Db() as c:
+                    rec_set(c, host, feed=1)
                 while load_settings()["enabled"]:
                     raw = r.readline()
                     if not raw:
@@ -276,8 +394,10 @@ def recorder_events(host):
                         log(c, dev, "recorder", f"{host}{f' channel {ch}' if per_channel else ''}: {code} {word}")
                         if code == "VideoLoss" and action in ("Start", "Stop"):
                             c.execute("UPDATE channels SET videoloss=? WHERE rec=? AND ch=?", (int(action == "Start"), host, ch))
-        except Exception as e:
-            _status["recorders"][host] = f"event feed: {type(e).__name__}"
+        except Exception:
+            pass
+        with Db() as c:
+            rec_set(c, host, feed=0)
         time.sleep(30)
 
 
@@ -286,29 +406,115 @@ class UnifiError(Exception):
     pass
 
 
-def unifi_get(s, path):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a):
+        return None                     # never carry a key to another address
+
+
+def unifi_req(s, path, key, method="GET", body=None, app="UniFi", raw=False, port=None, bearer=False):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False          # UniFi gateways use their own certificate
     ctx.verify_mode = ssl.CERT_NONE
-    scheme = "" if s["unifi_host"].startswith("http") else "https://"
-    req = urllib.request.Request(f"{scheme}{s['unifi_host'].rstrip('/')}/proxy/network/api/s/{urllib.parse.quote(s['unifi_site'] or 'default')}/{path}",
-                                 headers={"X-API-KEY": s["unifi_key"], "Accept": "application/json"})
-
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *a):
-            return None                 # never carry the key to another address
-    op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx), NoRedirect)
+    base = s["unifi_host"].rstrip("/")
+    base = base if base.startswith("http") else "https://" + base
+    if port:
+        base = f"https://{urllib.parse.urlsplit(base).hostname}:{port}"
+    head = {"Authorization": f"Bearer {key}"} if bearer else {"X-API-KEY": key}
+    req = urllib.request.Request(base + path, method=method, data=None if body is None else json.dumps(body).encode(),
+                                 headers={**head, "Accept": "*/*" if raw else "application/json", "Content-Type": "application/json"})
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx), _NoRedirect)
     try:
         with op.open(req, timeout=20) as r:
-            return json.loads(r.read())["data"]
+            data = r.read()
+            return data if raw else (json.loads(data) if data.strip() else {})
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
-            raise UnifiError("UniFi refused the API key. Create a fresh one and paste it in Settings.")
-        raise UnifiError(f"UniFi answered with error {e.code}.")
-    except (KeyError, ValueError):
-        raise UnifiError("UniFi sent an answer this app does not understand.")
+            raise UnifiError(f"{app} refused the API key. Create a fresh one and paste it in Settings.")
+        if e.code == 429:
+            raise UnifiError(f"{app} is busy. Try again in a few seconds.")
+        raise UnifiError(f"{app} answered with error {e.code}.")
+    except ValueError:
+        raise UnifiError(f"{app} sent an answer this app does not understand.")
     except OSError as e:
-        raise UnifiError(f"Cannot reach UniFi at {s['unifi_host']} ({getattr(e, 'reason', e)}).")
+        raise UnifiError(f"Cannot reach {app} at {s['unifi_host']} ({getattr(e, 'reason', e)}).")
+
+
+def unifi_get(s, path):
+    d = unifi_req(s, f"/proxy/network/api/s/{urllib.parse.quote(s['unifi_site'] or 'default')}/{path}", s["unifi_key"])
+    if not isinstance(d, dict) or "data" not in d:
+        raise UnifiError("UniFi sent an answer this app does not understand.")
+    return d["data"]
+
+
+NET = "/proxy/network/integration/v1"
+PROTECT = "/proxy/protect/integration/v1"
+
+
+def power_cycle(s, sw_mac, idx):
+    """Switch one PoE port off and on again, with UniFi's own port action."""
+    sites = unifi_req(s, f"{NET}/sites?limit=200", s["unifi_key"])["data"]
+    site = next((x for x in sites if x.get("internalReference") == (s["unifi_site"] or "default")), None)
+    if site is None:
+        raise UnifiError("The UniFi site in Settings was not found.")
+    devs = unifi_req(s, f"{NET}/sites/{site['id']}/devices?limit=200", s["unifi_key"])["data"]
+    dev = next((x for x in devs if norm_mac(x.get("macAddress")) == sw_mac), None)
+    if dev is None:
+        raise UnifiError("UniFi does not list that switch any more.")
+    unifi_req(s, f"{NET}/sites/{site['id']}/devices/{dev['id']}/interfaces/ports/{int(idx)}/actions", s["unifi_key"],
+              "POST", {"action": "POWER_CYCLE"})
+
+
+def protect_key(s):
+    return s["protect_key"] or s["unifi_key"]
+
+
+def protect(s, path, method="GET", body=None, raw=False):
+    return unifi_req(s, PROTECT + path, protect_key(s), method, body, "UniFi Protect", raw)
+
+
+def protect_streams(s, pid):
+    """(main, sub) addresses, asking Protect to create the ones that are missing. Both stay on the local network."""
+    path = f"/cameras/{urllib.parse.quote(pid)}/rtsps-stream"
+    have = protect(s, path)
+    need = [q for q in ("high", "low") if not have.get(q)]
+    if need:
+        have.update({k: v for k, v in protect(s, path, "POST", {"qualities": need}).items() if v})
+    out = []
+    for q in ("high", "low"):
+        m = re.match(r"rtsps://([^:/]+)(?::\d+)?/(\w+)", have.get(q) or "")
+        if not m:
+            raise UnifiError("UniFi Protect did not give a stream for this camera.")
+        out.append(f"rtsp://{m.group(1)}:7447/{m.group(2)}")
+    return out
+
+
+def store_protect(cams):
+    """Ubiquiti's own cameras and door readers. Other brands that Protect once adopted are
+    left out unless Protect is really using them, because they are already on a recorder."""
+    seen = []
+    with Db() as c:
+        for x in cams:
+            mac, up = norm_mac(x.get("mac")), x.get("state") == "CONNECTED"
+            own = re.match(r"(UVC|UA|AI|UP)\b", str(x.get("type") or ""), re.I)
+            if not mac or not x.get("id") or not (up or own):
+                continue
+            row = c.execute("SELECT * FROM devices WHERE mac=?", (mac,)).fetchone()
+            dev = row["id"] if row else upsert(c, None, mac)
+            if not row or not row["name"]:
+                c.execute("UPDATE devices SET name=? WHERE id=?", (str(x.get("name") or ""), dev))
+            if own:
+                c.execute("UPDATE devices SET vendor='Ubiquiti', model=? WHERE id=?", (x.get("type"), dev))
+            old = row["protect_state"] if row else ""
+            if old and old != x.get("state"):
+                log(c, dev, "protect", "UniFi Protect reconnected" if up else "UniFi Protect lost the connection")
+            c.execute("UPDATE devices SET protect_id=?, protect_state=? WHERE id=?", (x["id"], x.get("state") or "", dev))
+            if not c.execute("SELECT ip FROM devices WHERE id=?", (dev,)).fetchone()["ip"]:
+                seen.append((dev, up))
+        ids = [x.get("id") for x in cams]
+        for r in c.execute("SELECT id,protect_id FROM devices WHERE protect_id!=''").fetchall():
+            if r["protect_id"] not in ids:
+                c.execute("UPDATE devices SET protect_id='', protect_state='' WHERE id=?", (r["id"],))
+    store_reachability(seen)
 
 
 def poll_unifi(s):
@@ -325,6 +531,15 @@ def store_unifi(devs, active, known):
     now = time.time()
     with Db() as c:
         infra = {norm_mac(d.get("mac")) for d in devs}
+        # UniFi marks a link between its devices at one end only; collect the other ends too
+        feeds = set()
+        for d in devs:
+            up = d.get("uplink") or {}
+            if norm_mac(up.get("uplink_mac")) and up.get("uplink_remote_port"):
+                feeds.add((norm_mac(up["uplink_mac"]), int(up["uplink_remote_port"])))
+            for n in d.get("lldp_table") or []:
+                if norm_mac(n.get("chassis_id")) in infra and n.get("local_port_idx"):
+                    feeds.add((norm_mac(d.get("mac")), int(n["local_port_idx"])))
         wired = {}
         for u in active:
             if u.get("is_wired") and norm_mac(u.get("sw_mac")) and u.get("sw_port"):
@@ -353,7 +568,11 @@ def store_unifi(devs, active, known):
                 c.execute("INSERT OR REPLACE INTO ports VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (sw, idx, p.get("name") or f"Port {idx}", int(bool(p.get("up"))), p.get("speed") or 0,
                            int(bool(p.get("port_poe"))), int(p.get("poe_mode") not in (None, "off")), float(p.get("poe_power") or 0),
-                           rx, tx, rxb, txb, last_rx, last_mac, int(bool(p.get("is_uplink"))), len(wired.get((sw, idx), ())), now))
+                           rx, tx, rxb, txb, last_rx, last_mac, int(bool(p.get("is_uplink")) or (sw, idx) in feeds),
+                           max(len(wired.get((sw, idx), ())), int(p.get("mac_table_count") or 0)), now))
+        # a camera is never plugged into a link between switches: forget such places
+        c.execute("UPDATE devices SET sw_mac=NULL, sw_port=NULL WHERE EXISTS "
+                  "(SELECT 1 FROM ports p WHERE p.sw_mac=devices.sw_mac AND p.idx=devices.sw_port AND p.uplink=1)")
         for u in active:
             mac, ip = norm_mac(u.get("mac")), u.get("ip") or u.get("last_ip")
             if not mac or mac in infra or not ip:
@@ -365,8 +584,12 @@ def store_unifi(devs, active, known):
                 continue
             dev = upsert(c, ip, mac)
             _fill_unifi(c, dev, u)
+            if u.get("is_wired") is False:
+                ap = next((d.get("name") for d in devs if norm_mac(d.get("mac")) == norm_mac(u.get("ap_mac"))), "") or "access point"
+                c.execute("UPDATE devices SET wifi=? WHERE id=?", (f"{ap}, signal {u['signal']} dBm" if u.get("signal") else ap, dev))
             if u.get("is_wired"):
-                set_port(c, dev, norm_mac(u.get("sw_mac")), u.get("sw_port"), now)
+                c.execute("UPDATE devices SET wifi='' WHERE id=?", (dev,))
+                set_port(c, dev, real_switch(u, devs), u.get("sw_port"), now)
         # cameras that are down right now: UniFi still remembers where they were
         macs = {r["mac"] for r in c.execute("SELECT mac FROM devices WHERE mac IS NOT NULL")}
         for u in known:
@@ -390,6 +613,16 @@ def store_unifi(devs, active, known):
             set_port(c, r["id"], r["sw_mac"], r["idx"], None)
 
 
+def real_switch(u, devs):
+    """UniFi reports a door hub as the 'switch' of its reader, with the real switch only by name."""
+    sw = norm_mac(u.get("sw_mac"))
+    with_ports = {norm_mac(d.get("mac")): d.get("name") for d in devs if d.get("port_table")}
+    if sw in with_ports:
+        return sw
+    same = [m for m, n in with_ports.items() if n and n == u.get("last_uplink_name")]
+    return same[0] if len(same) == 1 else None
+
+
 def _fill_unifi(c, dev, u):
     r = c.execute("SELECT name,vendor FROM devices WHERE id=?", (dev,)).fetchone()
     if not r["name"] and u.get("name"):
@@ -402,6 +635,8 @@ def set_port(c, dev, sw, port, seen):
     if not sw or not port or not c.execute("SELECT 1 FROM switches WHERE mac=?", (sw,)).fetchone():
         return
     port = int(port)
+    if c.execute("SELECT 1 FROM ports WHERE sw_mac=? AND idx=? AND uplink=1", (sw, port)).fetchone():
+        return                          # only seen through another switch: its own port is not known
     r = c.execute("SELECT sw_mac,sw_port FROM devices WHERE id=?", (dev,)).fetchone()
     if (r["sw_mac"], r["sw_port"]) != (sw, port):
         name = c.execute("SELECT name FROM switches WHERE mac=?", (sw,)).fetchone()["name"]
@@ -534,6 +769,21 @@ def measure(url, secs=8):
             "fps": round((len(at) - 1) / d, 1), "kbps": int(size * 8 / 1000 / d), "gap": round(max(b - a for a, b in zip(at, at[1:])), 2)}
 
 
+def check_channel(r, cred):
+    u, p = (urllib.parse.quote(x, safe="") for x in cred)
+    out = {}
+    for kind, sub in (("main", 0), ("sub", 1)):
+        q = measure(f"rtsp://{u}:{p}@{r['rec']}:554/cam/realmonitor?channel={r['ch']}&subtype={sub}")
+        out[kind] = bool(q["ok"])
+        with Db() as c:
+            old = c.execute("SELECT ok FROM streams WHERE rec=? AND ch=? AND kind=?", (r["rec"], r["ch"], kind)).fetchone()
+            if old and old["ok"] != q["ok"]:
+                log(c, r["device_id"], "stream", f"{r['rec']} channel {r['ch']}: {kind} stream {'works again' if q['ok'] else 'stopped sending video'}")
+            c.execute("INSERT OR REPLACE INTO streams VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                      (r["rec"], r["ch"], kind, q["ok"], q.get("codec"), q.get("w"), q.get("h"), q.get("fps"), q.get("kbps"), q.get("gap"), time.time()))
+    return out
+
+
 def quality():
     recs = recorders()
     with Db() as c:
@@ -542,15 +792,7 @@ def quality():
         if r["rec"] not in recs or not load_settings()["enabled"]:
             continue
         _status["busy"] = f"Measuring streams: {n + 1} of {len(rows)}"
-        u, p = (urllib.parse.quote(x, safe="") for x in recs[r["rec"]])
-        for kind, sub in (("main", 0), ("sub", 1)):
-            q = measure(f"rtsp://{u}:{p}@{r['rec']}:554/cam/realmonitor?channel={r['ch']}&subtype={sub}")
-            with Db() as c:
-                old = c.execute("SELECT ok FROM streams WHERE rec=? AND ch=? AND kind=?", (r["rec"], r["ch"], kind)).fetchone()
-                if old and old["ok"] != q["ok"]:
-                    log(c, r["device_id"], "stream", f"{r['rec']} channel {r['ch']}: {kind} stream {'works again' if q['ok'] else 'stopped sending video'}")
-                c.execute("INSERT OR REPLACE INTO streams VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                          (r["rec"], r["ch"], kind, q["ok"], q.get("codec"), q.get("w"), q.get("h"), q.get("fps"), q.get("kbps"), q.get("gap"), time.time()))
+        check_channel(r, recs[r["rec"]])
     _status["last_quality"] = time.time()
 
 
@@ -621,6 +863,106 @@ def try_logins(s):
             c.execute("UPDATE devices SET login=?, login_tried=? WHERE id=?", (result, ",".join(tried[-12:]), r["id"]))
 
 
+# ── Restart one camera, only when a person asks ───────────────────────────────
+_reboots = {}              # device id -> {"ts", "state": restarting|back|failed, "text"}
+_reboot_lock = threading.Lock()
+REBOOT_WAIT = 240          # seconds a camera gets to come back
+REBOOT_PAUSE = 120         # seconds before the same camera can be restarted again
+
+
+def reboot_plan(d, port, sw, others, now=None):
+    """(how, sentence). how: 'poe', 'network' or '' when a restart is not safe or not possible."""
+    now = now or time.time()
+    if d["kind"] != "camera":
+        return "", "Recorders are not restarted from here."
+    no = "It is on Wi-Fi, so it cannot be restarted from a switch port." if d.get("wifi") else "Its switch port is not known, so its power cannot be switched off and on."
+    if port and sw:
+        where = f"{sw['name']} port {port['idx']}"
+        if port["uplink"]:
+            no = f"{where} connects to another switch or access point, so it is never restarted."
+        elif port["macs"] > 1 or any(o["online"] for o in others):
+            no = f"More than one device is on {where}. Restarting it would cut them off too."
+        elif not port["poe"] or not port["poe_on"] or (port["poe_w"] <= 0.3 and d["online"]):
+            no = f"It does not get its power from {where}, so it has to be restarted by hand."
+        elif not sw["online"] or now - port["updated"] >= 300:
+            no = f"There is no fresh information about {where}."
+        else:
+            return "poe", f"Power on {where} is switched off and on again. Only this camera is on that port."
+    if d["online"] and d["vendor"] == "Dahua" and d["login"].startswith("ok:"):
+        return "network", "The camera is told to restart over the network, with its saved password."
+    return "", no
+
+
+def find_plan(dev):
+    with Db() as c:
+        d = c.execute("SELECT * FROM devices WHERE id=?", (dev,)).fetchone()
+        if d is None:
+            return None, "", "Camera not found."
+        port = c.execute("SELECT * FROM ports WHERE sw_mac=? AND idx=?", (d["sw_mac"], d["sw_port"])).fetchone()
+        sw = c.execute("SELECT * FROM switches WHERE mac=?", (d["sw_mac"],)).fetchone()
+        others = c.execute("SELECT * FROM devices WHERE sw_mac=? AND sw_port=? AND id!=?", (d["sw_mac"], d["sw_port"], dev)).fetchall()
+        return (dict(d), *reboot_plan(dict(d), port and dict(port), sw and dict(sw), [dict(o) for o in others]))
+
+
+def reboot(dev):
+    """Returns a sentence for the person who pressed the button. Raises UnifiError when it did not happen."""
+    s = load_settings()
+    with _reboot_lock:
+        last = _reboots.get(dev)
+        if last and (last["state"] == "restarting" or time.time() - last["ts"] < REBOOT_PAUSE):
+            raise UnifiError("This camera was just restarted. Give it a few minutes.")
+        if s["unifi_key"] and s["unifi_host"]:
+            poll_unifi(s)          # decide on the port as it is now, not a minute ago
+        d, how, text = find_plan(dev)
+        if not how:
+            raise UnifiError(text)
+        if how == "poe":
+            power_cycle(s, d["sw_mac"], d["sw_port"])
+        else:
+            try:
+                dahua_get(d["ip"], (s["cam_user"], s["cam_pw"][int(d["login"][3:]) - 1]), "magicBox.cgi?action=reboot")
+            except Exception as e:
+                raise UnifiError(f"The camera did not accept the restart. {why_failed(e)}.")
+        _reboots[dev] = {"ts": time.time(), "state": "restarting", "text": "Restarting now."}
+        with Db() as c:
+            log(c, dev, "reboot", "Restarted by hand, " + ("by switching its port power off and on" if how == "poe" else "over the network"))
+    threading.Thread(target=watch_reboot, args=(d,), daemon=True).start()
+    return "Restart sent. It usually takes one to two minutes."
+
+
+def watch_reboot(d, sleep=time.sleep):
+    dev, t0, dropped = d["id"], time.time(), False
+    up = lambda: bool(d["ip"]) and subprocess.run(["ping", "-c1", "-W1", d["ip"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    state, text = "failed", f"It did not answer within {REBOOT_WAIT // 60} minutes after the restart."
+    while time.time() - t0 < REBOOT_WAIT:
+        ok = up()
+        if not ok:
+            dropped = True
+        elif dropped:
+            state, text = "back", f"Answered again {int(time.time() - t0)} seconds after the restart."
+            break
+        elif time.time() - t0 > 60:
+            state, text = "back", "It kept answering, so it may not have restarted."
+            break
+        sleep(2)
+    with Db() as c:
+        log(c, dev, "reboot", text)
+        rows = [dict(r) for r in c.execute("SELECT rec,ch,device_id FROM channels WHERE device_id=?", (dev,))]
+    if state == "back" and rows:
+        _reboots[dev].update(text=text + " Checking its video.")
+        sleep(45)                  # the recorder needs a moment to reconnect
+        recs = recorders()
+        for r in rows:
+            if r["rec"] in recs:
+                got = check_channel(r, recs[r["rec"]])
+                bad = [k for k, v in got.items() if not v]
+                text += f" Video check: {'both streams work' if not bad else ' and '.join(bad) + ' stream still gives no video'}."
+        with Db() as c:
+            log(c, dev, "reboot", text)
+    _reboots[dev].update(state=state, text=text, done=time.time())
+    _wake.set()
+
+
 # ── Main loop ─────────────────────────────────────────────────────────────────
 def guarded(name, fn, *a):
     try:
@@ -644,19 +986,21 @@ def loop():
         for h in set(recs) - feeds:
             feeds.add(h)
             threading.Thread(target=recorder_events, args=(h,), daemon=True).start()
-        if time.time() - last_rec > RECORDER_EVERY:
-            for h, cred in recs.items():
-                try:
-                    poll_recorder(h, cred)
-                    _status["recorders"][h] = "ok"
-                except Exception as e:
-                    _status["recorders"][h] = f"no answer ({type(e).__name__})"
+        slow = time.time() - last_rec > RECORDER_EVERY
+        if slow:
             last_rec = time.time()
         for h, cred in recs.items():
-            try:
-                poll_videoloss(h, cred)
-            except Exception:
-                pass
+            err = ""
+            for step in ((poll_recorder, poll_rec_info) if slow else ()) + (poll_rec_state, poll_videoloss):
+                try:
+                    step(h, cred)
+                except Exception as e:
+                    if isinstance(e, urllib.error.HTTPError) and e.code not in (401, 403):
+                        continue       # this model does not offer that information
+                    err = why_failed(e)
+                    break
+            note_recorder(h, err)
+            _status["recorders"][h] = err
         if s["unifi_host"] and s["unifi_key"]:
             try:
                 poll_unifi(s)
@@ -667,6 +1011,16 @@ def loop():
                 _status.update(unifi=f"Unexpected UniFi data ({type(e).__name__})", unifi_ok=False)
         else:
             _status.update(unifi="No API key yet. Add it in Settings.", unifi_ok=None)
+        if s["unifi_host"] and protect_key(s):
+            try:
+                store_protect(protect(s, "/cameras"))
+                _status.update(protect="Connected", protect_ok=True)
+            except UnifiError as e:
+                _status.update(protect=str(e), protect_ok=False)
+            except Exception as e:
+                _status.update(protect=f"Unexpected Protect data ({type(e).__name__})", protect_ok=False)
+        else:
+            _status.update(protect="", protect_ok=None)
         guarded("Reachability", poll_reachability)
         _status["last_poll"] = time.time()
         _wake.wait(POLL)
@@ -727,22 +1081,28 @@ def wipe():
 
 
 # ── What is wrong, in plain words ─────────────────────────────────────────────
-def diagnose(d, port, sw, other, streams, loss):
+def diagnose(d, port, sw, other, streams, loss, unlinked=()):
     """(level, sentence) for a device. level: ok, warn, down, unknown."""
     if d["online"] is None:
         return "unknown", "Not checked yet."
     where = f"{sw['name']} port {port['idx']}" if port and sw else ""
     if d["online"]:
         bad = [k for k, ok in streams.items() if not ok]
+        if unlinked:
+            return "warn", f"On the network, but recorder {unlinked[0]} is not connected to it. Check the camera's address and login on the recorder."
+        if d["protect_state"] and d["protect_state"] != "CONNECTED" and d["vendor"] == "Ubiquiti":
+            return "warn", "On the network, but UniFi Protect is not connected to it."
         if loss:
             return "warn", "On the network, but the recorder reports video loss. Check the camera's login on the recorder."
         if len(bad) == 2:
             return "warn", "On the network, but the recorder gets no video from it."
         if bad == ["sub"]:
-            return "warn", "Working, but its small (sub) stream sends no video. Check that stream in the camera's settings."
+            return "warn", "Working, but its small (sub) stream sends no video. A restart may fix it. If not, check that stream in the camera's settings."
         if bad == ["main"]:
             return "warn", "Working, but its main stream sends no video."
         return "ok", "Working."
+    if not where and d["wifi"]:
+        return "down", f"Offline. It is a Wi-Fi camera, last on {d['wifi']}. Check its power and the Wi-Fi signal."
     if not where:
         return "down", "Offline, and its switch port is not known yet. The port is learned from UniFi."
     if not sw["online"]:
@@ -766,12 +1126,17 @@ def diagnose(d, port, sw, other, streams, loss):
 def inventory():
     with Db() as c:
         devs = [dict(r) for r in c.execute("SELECT * FROM devices")]
-        chans = [dict(r) for r in c.execute("SELECT rec,ch,name,ip,device_id,videoloss FROM channels ORDER BY rec,ch")]
+        chans = [dict(r) for r in c.execute("SELECT rec,ch,name,ip,device_id,videoloss,state FROM channels ORDER BY rec,ch")]
         streams = {}
         for r in c.execute("SELECT * FROM streams"):
             streams.setdefault((r["rec"], r["ch"]), {})[r["kind"]] = dict(r)
         sws = {r["mac"]: dict(r) for r in c.execute("SELECT * FROM switches")}
         ports = {(r["sw_mac"], r["idx"]): dict(r) for r in c.execute("SELECT * FROM ports")}
+        recrows = {r["rec"]: dict(r) for r in c.execute("SELECT * FROM recorders")}
+        week = time.time() - 7 * 86400
+        drops = {r[0]: r[1] for r in c.execute("SELECT device_id,count(*) FROM history WHERE ts>? AND kind='offline' GROUP BY device_id", (week,))}
+        recdrops = {r[0]: r[1] for r in c.execute("SELECT device_id,count(*) FROM history WHERE ts>? AND kind='recdrop' GROUP BY device_id", (week,))}
+    wall = wall_cameras()
     at_port = {}
     for d in devs:
         if d["sw_mac"]:
@@ -790,11 +1155,17 @@ def inventory():
                 st[k] = bool(v["ok"]) or st.get(k, False)
             ch["streams"] = [{k: v[k] for k in ("kind", "ok", "codec", "w", "h", "fps", "kbps", "gap", "checked")}
                              for v in streams.get((ch["rec"], ch["ch"]), {}).values()]
-        others = [o for o in at_port.get(key, []) if o["id"] != d["id"]]
+        others = [o for o in at_port.get(key, []) if o["id"] != d["id"]] if d["sw_mac"] else []
+        how, plan = reboot_plan(d, port, sw, others)
+        cam_id = next((wall[(x["rec"], x["ch"])] for x in mine if (x["rec"], x["ch"]) in wall), "") or wall.get(d["protect_id"] or None, "")
         live = next((o for o in others if o["online"]), None)
-        level, why = diagnose(d, port, sw, (live["name"] or live["ip"] or live["mac"]) if live else "", st, any(x["videoloss"] for x in mine))
+        level, why = diagnose(d, port, sw, (live["name"] or live["ip"] or live["mac"]) if live else "", st, any(x["videoloss"] for x in mine),
+                              [x["rec"] for x in mine if x["state"] and x["state"] != "Connected"] if recs_up(recrows, mine) else ())
         out.append({k: d[k] for k in ("id", "mac", "ip", "name", "location", "notes", "vendor", "model", "firmware", "kind",
-                                      "online", "last_seen", "changed", "first_seen", "login")} |
+                                      "online", "last_seen", "changed", "first_seen", "login", "wifi", "protect_state")} |
+                   {"drops": drops.get(d["id"], 0), "recdrops": recdrops.get(d["id"], 0), "reboot": how, "reboot_text": plan,
+                    "rebooting": _reboots.get(d["id"]), "snap": snap_url(cam_id, d), "on_wall": bool(cam_id), "protect": bool(d["protect_id"]),
+                    "web": f"http://{d['ip']}" if d["ip"] and "80" in d["ports"].split(",") else ""} |
                    {"channels": mine, "level": level, "why": why, "sw_seen": d["sw_seen"],
                     "port": port and {"switch": sw["name"] if sw else "?", "switch_online": bool(sw and sw["online"]), "shared": port["macs"] > 1,
                                       **{k: port[k] for k in ("idx", "name", "up", "speed", "poe", "poe_on", "poe_w", "rx_bps", "tx_bps", "last_rx", "updated")}}})
@@ -802,14 +1173,70 @@ def inventory():
     for (m, i), p in sorted(ports.items(), key=lambda x: (sws.get(x[0][0], {}).get("name", ""), x[0][1])):
         plist.append({k: p[k] for k in ("idx", "name", "up", "speed", "poe", "poe_on", "poe_w", "rx_bps", "tx_bps", "last_rx", "uplink", "macs")} |
                      {"switch": sws.get(m, {}).get("name", "?"), "devices": [{"id": d["id"], "name": d["name"] or d["ip"] or d["mac"], "online": d["online"]} for d in at_port.get((m, i), [])]})
-    return out, plist
+    recout = []
+    for h in sorted(recrows):
+        r, d = recrows[h], next((x for x in out if x["ip"] == h), None)
+        mine = [x for x in chans if x["rec"] == h]
+        disks = json.loads(r["disks"])
+        names = {x["id"]: x["name"] for x in out}
+        off = [x for x in mine if x["state"] and x["state"] != "Connected"]
+        if d and d["online"] == 0:
+            level, why = "down", d["why"].replace("This camera", "The recorder").replace("the camera", "the recorder").replace("The camera", "The recorder")
+        elif r["ok"] == 0:
+            level, why = "down", f"{r['err']}. The recorder cannot be monitored until this is fixed."
+        elif any(not x["ok"] for x in disks):
+            level, why = "warn", "A disk reports an error. Recordings may be lost: check or replace it."
+        elif r["checked"] and not disks:
+            level, why = "warn", "No disk is reported, so nothing may be recording."
+        elif abs(r["clock_off"] or 0) > 120:
+            level, why = "warn", f"Its clock is off by {span(abs(r['clock_off']))}. Recording times will be wrong."
+        elif off:
+            level, why = "warn", f"{len(off)} of {len(mine)} cameras are not connected to it."
+        else:
+            level, why = ("ok", "Working.") if r["checked"] else ("unknown", "Not checked yet.")
+        recout.append({k: r[k] for k in ("rec", "ok", "model", "firmware", "clock_off", "feed", "checked")} |
+                      {"level": level, "why": why, "disks": disks, "id": d and d["id"], "name": d["name"] if d else h, "mac": d and d["mac"],
+                       "port": d and d["port"], "drops": d["drops"] if d else 0, "connected": len(mine) - len(off),
+                       "channels": [{"ch": x["ch"], "name": names.get(x["device_id"]) or x["name"], "ip": x["ip"], "id": x["device_id"], "state": x["state"],
+                                     "streams": x.get("streams", [])} for x in mine]})
+    return out, plist, recout
+
+
+def recs_up(recrows, mine):
+    """Only trust 'not connected' from a recorder that answers."""
+    return any(recrows.get(x["rec"], {}).get("ok") for x in mine)
+
+
+def wall_cameras():
+    """(recorder, channel) or Protect id -> camera id on this video wall."""
+    out = {}
+    for cam in load_wall_config().get("cameras") or []:
+        if str(cam.get("id", "")).startswith("unifi_"):
+            out[cam["id"][6:]] = cam["id"]
+            continue
+        u = urllib.parse.urlsplit(cam.get("url", ""))
+        m = re.search(r"channel=(\d+)", u.query)
+        if u.hostname and m:
+            out[(u.hostname, int(m.group(1)))] = cam["id"]
+    return out
+
+
+def snap_url(cam_id, d):
+    if cam_id:
+        try:
+            return f"/static/snapshots/{cam_id}.jpg?t={int(os.path.getmtime(f'{BASE}/static/snapshots/{cam_id}.jpg'))}"
+        except OSError:
+            pass
+    return f"/api/cameras/{d['id']}/picture?t={int(time.time() // 300)}" if d["protect_id"] and d["protect_state"] == "CONNECTED" else ""
 
 
 # ── Web ───────────────────────────────────────────────────────────────────────
 def public_settings():
     s = load_settings()
     return {"enabled": s["enabled"], "unifi_host": s["unifi_host"], "unifi_site": s["unifi_site"], "has_key": bool(s["unifi_key"]),
-            "key_set": s["unifi_key_set"], "cam_user": s["cam_user"], "has_pw": [bool(x) for x in s["cam_pw"]], "subnets": s["subnets"],
+            "key_set": s["unifi_key_set"],
+            "has_protect_key": bool(s["protect_key"]), "protect_key_set": s["protect_key_set"],
+            "has_access_key": bool(s["access_key"]), "access_key_set": s["access_key_set"], "cam_user": s["cam_user"], "has_pw": [bool(x) for x in s["cam_pw"]], "subnets": s["subnets"],
             "subnets_auto": ", ".join(scan_nets(dict(s, subnets="")))}
 
 
@@ -821,7 +1248,7 @@ def valid_net(x):
     return n.version == 4 and n.is_private and n.prefixlen >= 22
 
 
-def register(app, login_required):
+def register(app, login_required, load_config, save_config):
     bp = Blueprint("camhelper", __name__)
 
     def json_body():
@@ -836,8 +1263,8 @@ def register(app, login_required):
     @bp.route("/api/cameras")
     @login_required
     def data():
-        devs, ports = inventory()
-        return jsonify({"now": time.time(), "devices": devs, "ports": ports, "status": _status, "settings": public_settings()})
+        devs, ports, recs = inventory()
+        return jsonify({"now": time.time(), "devices": devs, "ports": ports, "recorders": recs, "status": _status, "settings": public_settings()})
 
     @bp.route("/api/cameras/<int:dev>/history")
     @login_required
@@ -886,22 +1313,25 @@ def register(app, login_required):
             return jsonify({"ok": False, "msg": "Networks should look like 192.168.3.0/24"}), 400
         if host != s["unifi_host"] and s["unifi_host"] and not b.get("unifi_key"):
             s["unifi_key"], s["unifi_key_set"] = "", 0   # a key only ever goes to the address it was saved for
+        if host != s["unifi_host"]:
+            s.update(protect_key="", protect_key_set=0, access_key="", access_key_set=0)
         s.update(unifi_host=host, subnets=nets, enabled=bool(b.get("enabled", s["enabled"])),
                  unifi_site=re.sub(r"[^\w\-]", "", str(b.get("unifi_site") or "default")) or "default",
                  cam_user=str(b.get("cam_user") or "admin").strip()[:60])
-        key = str(b.get("unifi_key") or "").strip()
-        if key:
-            if not re.fullmatch(r"[\x21-\x7e]{16,200}", key):
+        for name in ("unifi_key", "protect_key", "access_key"):
+            key = str(b.get(name) or "").strip()
+            if key and not re.fullmatch(r"[\x21-\x7e]{16,300}", key):
                 return jsonify({"ok": False, "msg": "That does not look like an API key."}), 400
-            s["unifi_key"], s["unifi_key_set"] = key, time.time()
+            if key:
+                s[name], s[name + "_set"] = key, time.time()
+            elif name in (b.get("clear_keys") or []):
+                s[name], s[name + "_set"] = "", 0
         for i, p in enumerate((b.get("cam_pw") or [])[:3]):
             if p:
                 s["cam_pw"][i] = str(p)[:120]
         for i in b.get("clear_pw") or []:
             if i in (0, 1, 2):
                 s["cam_pw"][i] = ""
-        if b.get("clear_key"):
-            s["unifi_key"], s["unifi_key_set"] = "", 0
         save_settings(s)
         _wake.set()
         return jsonify({"ok": True, "settings": public_settings()})
@@ -909,13 +1339,82 @@ def register(app, login_required):
     @bp.route("/api/cameras/unifi-test", methods=["POST"])
     @login_required
     def unifi_test():
-        s = load_settings()
-        if json_body() is None or not s["unifi_host"] or not s["unifi_key"]:
-            return jsonify({"ok": False, "msg": "Save the UniFi address and API key first."}), 400
+        s, b = load_settings(), json_body()
+        if b is None or not s["unifi_host"]:
+            return jsonify({"ok": False, "msg": "Save the UniFi address first."}), 400
+        what = b.get("app", "network")
         try:
+            if what == "protect":
+                if not protect_key(s):
+                    raise UnifiError("Save an API key first.")
+                own = [x for x in protect(s, "/cameras") if x.get("state") == "CONNECTED"]
+                return jsonify({"ok": True, "msg": f"Protect connected. {len(own)} cameras online there."})
+            if what == "access":
+                if not s["access_key"]:
+                    raise UnifiError("Save an Access API key first.")
+                unifi_req(s, "/api/v1/developer/devices", s["access_key"], app="UniFi Access", port=12445, bearer=True)
+                return jsonify({"ok": True, "msg": "Access accepted the key."})
+            if not s["unifi_key"]:
+                raise UnifiError("Save the UniFi API key first.")
             d = unifi_get(s, "stat/device")
             return jsonify({"ok": True, "msg": f"Connected. {sum(1 for x in d if x.get('port_table'))} switches found."})
         except UnifiError as e:
             return jsonify({"ok": False, "msg": str(e)}), 400
+
+    @bp.route("/api/cameras/<int:dev>/reboot", methods=["POST"])
+    @login_required
+    def do_reboot(dev):
+        b = json_body()
+        if not isinstance(b, dict) or b.get("confirm") is not True:
+            return jsonify({"ok": False, "msg": "Please confirm the restart."}), 400
+        if not load_settings()["enabled"]:
+            return jsonify({"ok": False, "msg": "Turn the camera helper on in Settings first."}), 400
+        try:
+            return jsonify({"ok": True, "msg": reboot(dev)})
+        except UnifiError as e:
+            return jsonify({"ok": False, "msg": str(e)}), 409
+
+    pictures = {}
+
+    @bp.route("/api/cameras/<int:dev>/picture")
+    @login_required
+    def picture(dev):
+        with Db() as c:
+            r = c.execute("SELECT protect_id FROM devices WHERE id=?", (dev,)).fetchone()
+        if not r or not r["protect_id"]:
+            return "", 404
+        if dev not in pictures or time.time() - pictures[dev][0] > 240:
+            try:
+                pictures[dev] = (time.time(), protect(load_settings(), f"/cameras/{urllib.parse.quote(r['protect_id'])}/snapshot", raw=True))
+            except UnifiError:
+                return "", 502
+        return Response(pictures[dev][1], mimetype="image/jpeg", headers={"Cache-Control": "private, max-age=240"})
+
+    @bp.route("/api/cameras/<int:dev>/add-to-wall", methods=["POST"])
+    @login_required
+    def add_to_wall(dev):
+        if json_body() is None:
+            return jsonify({"ok": False, "msg": "Bad request"}), 400
+        with Db() as c:
+            r = c.execute("SELECT * FROM devices WHERE id=?", (dev,)).fetchone()
+        if not r or not r["protect_id"]:
+            return jsonify({"ok": False, "msg": "Only UniFi Protect cameras are added from here."}), 400
+        try:
+            url, sub = protect_streams(load_settings(), r["protect_id"])
+        except UnifiError as e:
+            return jsonify({"ok": False, "msg": str(e)}), 409
+        cfg, cid = load_config(), "unifi_" + r["protect_id"]
+        cams = cfg.get("cameras") or []
+        cam = next((x for x in cams if x.get("id") == cid), None)
+        if cam is None:
+            cam = {"id": cid, "name": r["name"] or "UniFi camera"}
+            cams.append(cam)
+        # "fit" keeps the shape: door readers send a tall picture
+        cam.update(url=url, substream=sub, use_substream=True, fill_mode=cam.get("fill_mode", "fit"))
+        cfg["cameras"] = cams
+        save_config(cfg)
+        with Db() as c:
+            log(c, dev, "wall", "Added to this video wall's camera list")
+        return jsonify({"ok": True, "msg": "Added. Open Video wall and drag it onto a TV."})
 
     app.register_blueprint(bp)
