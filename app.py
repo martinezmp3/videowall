@@ -526,6 +526,7 @@ def factory_reset():
     subprocess.run(['python3', '/opt/videowall/setup_screen_gen.py'], check=False)
 
     save_config(cfg)
+    camhelper.wipe()
 
     # Start WiFi AP in background
     ap_cmd = (
@@ -2100,5 +2101,10 @@ def layout_live():
         return jsonify({'ok': False, 'msg': str(e)}), 500
 
 
+# ── Camera helper (cameras.db, /cameras) ──────────────────
+import camhelper
+camhelper.register(app, login_required)
+
 if __name__=='__main__':
+    camhelper.start()
     app.run(host='0.0.0.0', port=5000, debug=False)

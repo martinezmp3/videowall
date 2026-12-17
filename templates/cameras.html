@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Cameras — VideoWall</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--panel2:#1c2128;--line:#30363d;--text:#e6edf3;--muted:#9aa4ae;--accent:#58a6ff;--green:#3fb950;--amber:#d29922;--red:#f85149}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input,textarea,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.top{display:flex;align-items:center;gap:.5rem;padding:.5rem .8rem;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+.top b{margin-right:auto}
+.btn{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:.4rem .75rem;min-height:38px;text-decoration:none;color:var(--text);display:inline-flex;align-items:center}
+.btn.go{background:#238636;border-color:#238636;font-weight:600}
+.btn:disabled{opacity:.5;cursor:default}
+main{max-width:1100px;margin:0 auto;padding:.8rem}
+.tabs{display:flex;gap:1.2rem;border-bottom:1px solid var(--line);margin-bottom:.8rem}
+.tabs button{background:none;border:none;border-bottom:2px solid transparent;padding:.5rem 0;color:var(--muted)}
+.tabs button[aria-selected=true]{color:var(--text);border-color:var(--accent)}
+.sum{display:flex;gap:.4rem;flex-wrap:wrap;margin-bottom:.6rem}
+.sum button{background:none;border:1px solid var(--line);border-radius:6px;padding:.35rem .7rem;min-height:38px}
+.sum button[aria-pressed=true]{border-color:var(--accent)}
+.sum input{flex:1 1 180px;min-width:0}
+input,textarea{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:.45rem .6rem;width:100%}
+.note{color:var(--muted);font-size:.87rem;margin:.2rem 0 .7rem}
+.note.bad{color:var(--red)}
+.row{border-bottom:1px solid var(--line)}
+.row>button{display:grid;grid-template-columns:14px minmax(0,1.3fr) minmax(0,1fr) minmax(0,2fr);gap:.2rem .7rem;width:100%;text-align:left;background:none;border:none;padding:.65rem .2rem;align-items:baseline}
+.row>button:hover{background:var(--panel)}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--muted)}
+.ok .dot{background:var(--green)}.warn .dot{background:var(--amber)}.down .dot{background:var(--red)}
+.nm{font-weight:600;overflow-wrap:anywhere}
+.sub{color:var(--muted);font-size:.87rem;overflow-wrap:anywhere}
+.down .why{color:#ff938a}.warn .why{color:#e3b341}
+.det{padding:.2rem .2rem 1rem 1.6rem;display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))}
+.det h3,.set h3{font-size:.95rem;margin:0 0 .4rem}
+dl{display:grid;grid-template-columns:auto 1fr;gap:.15rem .8rem;margin:0;font-size:.9rem}
+dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
+label{display:block;font-size:.87rem;color:var(--muted);margin-bottom:.6rem}
+label input,label textarea{margin-top:.2rem;color:var(--text)}
+.hist{list-style:none;margin:0;padding:0;font-size:.87rem;max-height:220px;overflow:auto}
+.hist li{padding:.2rem 0}.hist time{color:var(--muted);margin-right:.5rem}
+.tw{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:.9rem}
+th{text-align:left;color:var(--muted);font-weight:500}
+th,td{padding:.4rem .6rem .4rem 0;border-bottom:1px solid var(--line);white-space:nowrap}
+td.n{font-variant-numeric:tabular-nums}
+.set{display:grid;gap:1.5rem;max-width:560px}
+.chk{display:flex;gap:.6rem;align-items:center;color:var(--text);font-size:1rem}.chk input{width:20px;height:20px;margin:0}
+.acts{display:flex;gap:.5rem;flex-wrap:wrap}
+.toast{position:fixed;left:50%;bottom:1rem;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:.6rem 1rem;max-width:92vw}
+.toast.err{border-color:var(--red)}
+@media(max-width:700px){.row>button{grid-template-columns:14px minmax(0,1fr)}.row>button>:nth-child(n+3){grid-column:2}.det{padding-left:.2rem}}
+</style>
+</head>
+<body>
+<div class="top"><b>Cameras</b><span class="sub">{{ hostname }}</span><a class="btn" href="/">Video wall</a></div>
+<main>
+  <div class="tabs" role="tablist">
+    <button role="tab" data-t="cams" aria-selected="true">Cameras</button>
+    <button role="tab" data-t="ports" aria-selected="false">Switch ports</button>
+    <button role="tab" data-t="set" aria-selected="false">Settings</button>
+  </div>
+  <p class="note" id="state"></p>
+  <section id="cams">
+    <div class="sum" id="sum"></div>
+    <div id="list"></div>
+  </section>
+  <section id="ports" hidden><div class="tw"><table><thead><tr><th>Switch</th><th>Port</th><th>Link</th><th>PoE</th><th>From device</th><th>To device</th><th>Last activity</th><th>Camera</th></tr></thead><tbody id="ptab"></tbody></table></div></section>
+  <section id="set" hidden>
+    <form class="set" id="form" autocomplete="off">
+      <div><label class="chk"><input type="checkbox" id="enabled"> Camera helper on</label>
+        <p class="note">Turn it on at one video wall per site. It only reads information; it does not restart anything.</p></div>
+      <div><h3>UniFi Network</h3>
+        <label>Gateway address<input id="unifi_host" placeholder="192.168.1.1" inputmode="url"></label>
+        <label>Site<input id="unifi_site" placeholder="default"></label>
+        <label>New API key<input id="unifi_key" type="password" autocomplete="new-password"></label>
+        <p class="note" id="keynote"></p>
+        <div class="acts"><button type="button" class="btn" id="utest">Test connection</button></div></div>
+      <div><h3>Camera logins</h3>
+        <label>User name<input id="cam_user" autocomplete="off"></label>
+        <label>Password 1 <span id="p0s"></span><input id="p0" type="password" autocomplete="new-password"></label>
+        <label>Password 2 <span id="p1s"></span><input id="p1" type="password" autocomplete="new-password"></label>
+        <label>Password 3 <span id="p2s"></span><input id="p2" type="password" autocomplete="new-password"></label>
+        <p class="note">Leave a box empty to keep what is saved. Each password is tried once per camera, so cameras do not lock.</p></div>
+      <div><h3>Networks to scan</h3>
+        <label>Networks<input id="subnets"></label><p class="note" id="netnote"></p></div>
+      <div class="acts"><button class="btn go" type="submit">Save settings</button></div>
+    </form>
+    <div class="set" style="margin-top:1.5rem"><div><h3>Run now</h3><div class="acts">
+      <button class="btn" data-job="scan">Scan network</button>
+      <button class="btn" data-job="quality">Measure streams</button>
+      <button class="btn" data-job="logins">Try camera passwords</button></div></div></div>
+  </section>
+</main>
+<div class="toast" id="toast" role="status" hidden></div>
+<script>
+(function(){"use strict";
+var D=null, filter="all", open=null, formLoaded=false;
+var $=function(i){return document.getElementById(i)};
+function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
+function toast(m,err){var t=$("toast");t.textContent=m;t.className="toast"+(err?" err":"");t.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(function(){t.hidden=true},err?7000:3000)}
+function api(u,b){return fetch(u,b===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}).then(function(r){
+  if(r.redirected&&/\/login/.test(r.url)){location.href="/login";throw new Error("Logged out")}
+  return r.json().then(function(j){if(!r.ok)throw new Error(j.msg||"Request failed");return j})})}
+function ago(t){if(!t)return"never";var s=Math.max(0,D.now-t);if(s<90)return"just now";if(s<5400)return Math.round(s/60)+" min ago";if(s<129600)return Math.round(s/3600)+" hours ago";return Math.round(s/86400)+" days ago"}
+function rate(b){return b>=1e6?(b/1e6).toFixed(1)+" Mbps":b>=1000?Math.round(b/1000)+" kbps":b>0?b+" bps":"none"}
+function name(d){return d.name||d.model||d.ip||d.mac}
+function portText(p){return p?p.switch+", port "+p.idx:"Port not known"}
+function link(p){return p.up?(p.speed>=1000?p.speed/1000+" Gbps":p.speed+" Mbps"):"No link"}
+function poe(p){return !p.poe?"none":!p.poe_on?"Off":p.poe_w.toFixed(1)+" W"}
+var order={down:0,warn:1,unknown:2,ok:3};
+function render(){
+  var S=D.status,s=D.settings,m=[];
+  var st=$("state");st.className="note";
+  if(!s.enabled)m.push("The camera helper is off. Turn it on in Settings.");
+  else{ if(S.busy)m.push(S.busy+"."); m.push(S.last_poll?"Checked "+ago(S.last_poll)+".":"First check is running.");
+    if(S.unifi_ok!==true&&S.unifi){m.push("UniFi: "+S.unifi);if(S.unifi_ok===false)st.className="note bad"}
+    Object.keys(S.recorders).forEach(function(h){if(S.recorders[h]!=="ok")m.push("Recorder "+h+": "+S.recorders[h]+".")});
+    if(S.error)m.push(S.error) }
+  st.textContent=m.join(" ");
+  if(!(open&&document.activeElement&&document.activeElement.closest&&document.activeElement.closest(".det"))){cams()}
+  ports();settings();
+}
+function cams(){
+  var cs=D.devices.filter(function(d){return d.kind!=="recorder"}),n={all:cs.length,down:0,warn:0,ok:0,unknown:0};
+  cs.forEach(function(d){n[d.level]++});
+  var box=$("sum"),q=$("q")?$("q").value:"",had=document.activeElement===$("q");
+  if(!box.children.length){[["all","All"],["down","Offline"],["warn","Needs attention"],["ok","Working"]].forEach(function(x){
+      var b=el("button");b.dataset.f=x[0];b.dataset.l=x[1];b.onclick=function(){filter=x[0];cams()};box.appendChild(b)});
+    var i=el("input");i.id="q";i.type="search";i.placeholder="Search name, IP, MAC, port";i.setAttribute("aria-label","Search cameras");i.oninput=cams;box.appendChild(i)}
+  [].forEach.call(box.querySelectorAll("button"),function(b){b.textContent=b.dataset.l+" "+n[b.dataset.f];b.setAttribute("aria-pressed",String(filter===b.dataset.f))});
+  q=q.trim().toLowerCase();
+  cs=cs.filter(function(d){return filter==="all"||d.level===filter}).filter(function(d){
+    return !q||[d.name,d.location,d.notes,d.ip,d.mac,d.model,d.vendor,portText(d.port),d.channels.map(function(c){return c.rec+" channel "+c.ch+" "+c.name}).join(" ")].join(" ").toLowerCase().indexOf(q)>=0});
+  cs.sort(function(a,b){return order[a.level]-order[b.level]||name(a).localeCompare(name(b),undefined,{numeric:true})});
+  var L=$("list");L.textContent="";
+  cs.forEach(function(d){
+    var r=el("div","row "+d.level),b=el("button");b.setAttribute("aria-expanded",String(open===d.id));
+    b.appendChild(el("span","dot"));
+    var a=el("span");a.appendChild(el("div","nm",name(d)));a.appendChild(el("div","sub",[d.location,name(d)===d.ip?"":d.ip].filter(Boolean).join(", ")));b.appendChild(a);
+    var p=el("span");p.appendChild(el("div","",portText(d.port)));
+    if(d.port)p.appendChild(el("div","sub",link(d.port)+", PoE "+poe(d.port)+", traffic "+rate(d.port.rx_bps)));b.appendChild(p);
+    var w=el("span");w.appendChild(el("div","why",d.why));if(d.level==="down"&&d.last_seen)w.appendChild(el("div","sub","Last seen "+ago(d.last_seen)));b.appendChild(w);
+    b.onclick=function(){open=open===d.id?null:d.id;cams()};r.appendChild(b);
+    if(open===d.id)r.appendChild(detail(d));
+    L.appendChild(r)});
+  if(!cs.length)L.appendChild(el("p","note",D.devices.length?"No camera matches.":"No cameras found yet."));
+}
+function dl(rows){var x=el("dl");rows.forEach(function(r){if(r[1]==null||r[1]==="")return;x.appendChild(el("dt","",r[0]));x.appendChild(el("dd","",r[1]))});return x}
+function detail(d){
+  var w=el("div","det"),a=el("div"),p=d.port;
+  a.appendChild(el("h3","","Where it is"));
+  a.appendChild(dl([["Switch port",portText(p)+(p&&p.name&&!/^Port \d+$/.test(p.name)?" ("+p.name+")":"")],["Link",p&&link(p)],["PoE power",p&&poe(p)],["From camera",p&&rate(p.rx_bps)],["Last activity",p&&ago(p.last_rx)],
+    ["Shared port",p&&p.shared?"Yes, more than one device is on this port":""],["IP address",d.ip],["MAC address",d.mac||"Not known yet"],["Last seen",ago(d.last_seen)]]));
+  w.appendChild(a);
+  var b=el("div");b.appendChild(el("h3","","Camera and video"));
+  var rows=[["Brand",d.vendor],["Model",d.model],["Firmware",d.firmware],["Password",d.login.indexOf("ok:")===0?"Password "+d.login.slice(3)+" works":d.login==="refused"?"None of the saved passwords work":d.login==="unknown"?"Could not be tested":""]];
+  d.channels.forEach(function(c){rows.push(["Recorder",c.rec+", channel "+c.ch+(c.name?" ("+c.name+")":"")]);
+    c.streams.forEach(function(s){rows.push([s.kind==="main"?"Main stream":"Sub stream",s.ok?[(s.codec||"").toUpperCase(),s.w+"x"+s.h,s.fps+" fps",rate(s.kbps*1000)].join(", ")+(s.gap>1?", choppy (gap "+s.gap+" s)":""):"No video"])})});
+  if(!d.channels.length)rows.push(["Recorder","Not on a recorder"]);
+  b.appendChild(dl(rows));w.appendChild(b);
+  var f=el("form");f.appendChild(el("h3","","Your notes"));
+  [["name","Name"],["location","Location in the store"],["notes","Notes"]].forEach(function(x){var l=el("label","",x[1]),i=el(x[0]==="notes"?"textarea":"input");i.name=x[0];i.value=d[x[0]];l.appendChild(i);f.appendChild(l)});
+  var sv=el("button","btn","Save");f.appendChild(sv);
+  f.onsubmit=function(e){e.preventDefault();api("/api/cameras/"+d.id,{name:f.elements.name.value,location:f.elements.location.value,notes:f.elements.notes.value}).then(function(){document.activeElement.blur();toast("Saved.");load()}).catch(function(x){toast(x.message,true)})};
+  w.appendChild(f);
+  var h=el("div");h.appendChild(el("h3","","History"));var u=el("ul","hist");h.appendChild(u);w.appendChild(h);
+  api("/api/cameras/"+d.id+"/history").then(function(r){r.forEach(function(x){var li=el("li");li.appendChild(el("time","",new Date(x.ts*1000).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})));li.appendChild(document.createTextNode(x.text));u.appendChild(li)});if(!r.length)u.appendChild(el("li","","Nothing yet."))}).catch(function(){});
+  return w}
+function ports(){var t=$("ptab");t.textContent="";
+  D.ports.forEach(function(p){var r=el("tr");[p.switch,p.idx+(/^Port \d+$/.test(p.name)?"":" "+p.name),link(p),poe(p),rate(p.rx_bps),rate(p.tx_bps),ago(p.last_rx),p.uplink?"Uplink":p.devices.map(function(d){return d.name+(d.online?"":" (offline)")}).join(", ")].forEach(function(x){r.appendChild(el("td","n",x))});t.appendChild(r)});
+  if(!D.ports.length){var r=el("tr"),c=el("td","note","Switch ports appear after the UniFi API key is saved in Settings.");c.colSpan=8;r.appendChild(c);t.appendChild(r)}}
+function settings(){var s=D.settings;
+  $("keynote").textContent=s.has_key?"A key is saved (added "+ago(s.key_set)+"). Paste a fresh one here to replace it.":"No key saved. Create one in UniFi under Settings, Control Plane, Integrations.";
+  s.has_pw.forEach(function(h,i){$("p"+i+"s").textContent=h?"(saved)":"(empty)"});
+  $("netnote").textContent="Leave empty to use the recorders' networks"+(s.subnets_auto?": "+s.subnets_auto:"")+".";
+  if(formLoaded)return;formLoaded=true;$("enabled").checked=s.enabled;["unifi_host","unifi_site","cam_user","subnets"].forEach(function(k){$(k).value=s[k]})}
+$("form").onsubmit=function(e){e.preventDefault();
+  api("/api/cameras/settings",{enabled:$("enabled").checked,unifi_host:$("unifi_host").value,unifi_site:$("unifi_site").value,unifi_key:$("unifi_key").value,cam_user:$("cam_user").value,cam_pw:[$("p0").value,$("p1").value,$("p2").value],subnets:$("subnets").value})
+  .then(function(){["unifi_key","p0","p1","p2"].forEach(function(k){$(k).value=""});toast("Settings saved.");load()}).catch(function(x){toast(x.message,true)})};
+$("utest").onclick=function(){var b=this;b.disabled=true;api("/api/cameras/unifi-test",{}).then(function(j){toast(j.msg)}).catch(function(x){toast(x.message,true)}).then(function(){b.disabled=false})};
+[].forEach.call(document.querySelectorAll("[data-job]"),function(b){b.onclick=function(){api("/api/cameras/run",{job:b.dataset.job}).then(function(){toast("Started. Progress shows at the top.");setTimeout(load,4000)}).catch(function(x){toast(x.message,true)})}});
+[].forEach.call(document.querySelectorAll("[data-t]"),function(b){b.onclick=function(){[].forEach.call(document.querySelectorAll("[data-t]"),function(x){x.setAttribute("aria-selected",String(x===b));$(x.dataset.t).hidden=x!==b})}});
+function load(){return api("/api/cameras").then(function(j){D=j;render()}).catch(function(x){toast("Could not load: "+x.message,true)})}
+load();setInterval(function(){if(!document.hidden)load()},15000);
+})();
+</script>
+</body>
+</html>

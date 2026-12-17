@@ -10,4 +10,5 @@ mediamtx
 config.yml
 state.json
 supervisor.py.bak
-build/authorized_keys
+cameras.db*
+helper.json*
