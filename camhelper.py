@@ -88,7 +88,8 @@ def init_db():
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
         for table, col, kind in (("channels", "state", "TEXT DEFAULT ''"), ("devices", "protect_id", "TEXT DEFAULT ''"),
-                                 ("devices", "protect_state", "TEXT DEFAULT ''"), ("devices", "wifi", "TEXT DEFAULT ''")):
+                                 ("devices", "protect_state", "TEXT DEFAULT ''"), ("devices", "wifi", "TEXT DEFAULT ''"),
+                                 ("devices", "hostname", "TEXT DEFAULT ''"), ("recorders", "type", "TEXT DEFAULT 'dahua'")):
             if col not in [r["name"] for r in c.execute(f"PRAGMA table_info({table})")]:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
     os.chmod(DB_PATH, 0o600)
@@ -349,7 +350,190 @@ def note_recorder(host, err):
                 log(c, rec_dev(c, host), "offline", f"Recorder problem: {err}")
 
 
+# ── Recorders (Reolink) ───────────────────────────────────────────────────────
+class ReolinkRefused(Exception):
+    pass
+
+
+_reo_tok = {}              # host -> (scheme, token, expires)
+_reo_bad = {}              # host -> (time, password hash): do not hammer a recorder that refuses the login
+_reo_lock = threading.RLock()
+
+
+def _reo_http(scheme, host, query, body=None, raw=False):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False          # recorders use their own certificate
+    ctx.verify_mode = ssl.CERT_NONE
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx), _NoRedirect)
+    req = urllib.request.Request(f"{scheme}://{host}/cgi-bin/api.cgi?{query}", data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with op.open(req, timeout=15) as r:
+        data = r.read()
+    return data if raw else json.loads(data)
+
+
+def reo_login(host, cred):
+    """(scheme, token). One login is kept for most of an hour instead of logging in every minute."""
+    with _reo_lock:
+        t = _reo_tok.get(host)
+        if t and t[2] > time.time():
+            return t[0], t[1]
+        mark = hashlib.sha256("\0".join(cred).encode()).hexdigest()
+        bad = _reo_bad.get(host)
+        if bad and bad[1] == mark and time.time() - bad[0] < 3600:
+            raise ReolinkRefused()
+        body = [{"cmd": "Login", "param": {"User": {"Version": "0", "userName": cred[0], "password": cred[1]}}}]
+        try:
+            scheme, r = "https", _reo_http("https", host, "cmd=Login", body)
+        except OSError:
+            scheme, r = "http", _reo_http("http", host, "cmd=Login", body)
+        tok = (r[0].get("value") or {}).get("Token") or {}
+        if not tok.get("name"):
+            _reo_bad[host] = (time.time(), mark)
+            raise ReolinkRefused()
+        _reo_bad.pop(host, None)
+        _reo_tok[host] = (scheme, tok["name"], time.time() + max(60, int(tok.get("leaseTime") or 3600) - 600))
+        return scheme, tok["name"]
+
+
+def reo_get(host, cred, *cmds):
+    """Values for the commands, None where the recorder does not offer one."""
+    body = [{"cmd": c, "action": 0, "param": p} for c, p in cmds]
+    for again in (True, False):
+        scheme, tok = reo_login(host, cred)
+        r = _reo_http(scheme, host, f"cmd={cmds[0][0]}&token={tok}", body)
+        if again and any((x.get("error") or {}).get("rspCode") == -6 for x in r):
+            _reo_tok.pop(host, None)        # "please login first": the session was closed
+            continue
+        return [x.get("value") for x in r]
+
+
+def reo_picture(host, cred, ch):
+    scheme, tok = reo_login(host, cred)
+    data = _reo_http(scheme, host, f"cmd=Snap&channel={ch - 1}&rs={os.urandom(6).hex()}&token={tok}", raw=True)
+    if data[:2] != b"\xff\xd8":
+        _reo_tok.pop(host, None)
+        return None
+    small = subprocess.run(["ffmpeg", "-v", "quiet", "-i", "-", "-vf", "scale=960:-2", "-q:v", "5", "-f", "mjpeg", "-"],
+                           input=data, capture_output=True, timeout=20).stdout
+    return small or data
+
+
+def slot_cred(s, login):
+    """The saved password that a device accepted."""
+    m = re.fullmatch(r"ok:(\d)", login or "")
+    pw = s["cam_pw"][int(m.group(1)) - 1] if m else ""
+    return (s["cam_user"], pw) if pw else None
+
+
+def reolinks(s):
+    """{host: login} of the Reolink recorders found on the network."""
+    with Db() as c:
+        rows = c.execute("SELECT r.rec, d.login FROM recorders r JOIN devices d ON d.ip=r.rec WHERE r.type='reolink' AND d.kind='recorder'").fetchall()
+    return {r["rec"]: slot_cred(s, r["login"]) for r in rows}
+
+
+def find_reolinks(s):
+    """Ask new Reolink devices what they are: a camera or a recorder."""
+    with Db() as c:
+        rows = [dict(r) for r in c.execute("SELECT * FROM devices WHERE kind='camera' AND online=1 AND ip IS NOT NULL AND model='' "
+                                           "AND (mac LIKE 'ec:71:db:%' OR vendor LIKE 'Reolink%')")]
+    for d in rows:
+        ports, cred = set(d["ports"].split(",")), slot_cred(s, d["login"])
+        if not cred or not ports & {"80", "443"}:
+            continue
+        try:
+            info = (reo_get(d["ip"], cred, ("GetDevInfo", {}))[0] or {}).get("DevInfo") or {}
+        except (ReolinkRefused, OSError, ValueError, LookupError):
+            continue
+        with Db() as c:
+            c.execute("UPDATE devices SET vendor='Reolink', model=?, firmware=? WHERE id=?", (info.get("model") or "", info.get("firmVer") or "", d["id"]))
+            if info.get("type") == "NVR" or int(info.get("channelNum") or 1) > 1:
+                c.execute("UPDATE devices SET kind='recorder', name=CASE WHEN name='' THEN ? ELSE name END WHERE id=?",
+                          (f"Reolink recorder {d['ip']}", d["id"]))
+                c.execute("INSERT OR IGNORE INTO recorders(rec) VALUES(?)", (d["ip"],))
+                rec_set(c, d["ip"], type="reolink", model=info.get("model") or "", firmware=info.get("firmVer") or "")
+
+
+def poll_reolink(host, cred):
+    st, hdd, tm = reo_get(host, cred, ("GetChannelstatus", {}), ("GetHddInfo", {}), ("GetTime", {}))
+    chans = (st or {}).get("status") or []
+    up = [x["channel"] for x in chans if x.get("online")]
+    names = {x["channel"]: x.get("name") or "" for x in chans}
+    blank = [n for n in up if not names.get(n)]
+    if blank:                               # older models keep the names with the text on the picture
+        got = reo_get(host, cred, *[("GetOsd", {"channel": n}) for n in blank])
+        for n, v in zip(blank, got):
+            names[n] = (((v or {}).get("Osd") or {}).get("osdChannel") or {}).get("name") or ""
+    disks = [{"name": f"disk {i + 1}", "ok": bool(x.get("mount") and x.get("format")), "total": int(x.get("capacity") or 0) * 10**6}
+             for i, x in enumerate((hdd or {}).get("HddInfo") or [])]
+    t = (tm or {}).get("Time")
+    off = round(time.mktime((t["year"], t["mon"], t["day"], t["hour"], t["min"], t["sec"], 0, 0, -1)) - time.time()) if t else None
+    store_reolink(host, [{"ch": x["channel"] + 1, "up": bool(x.get("online")), "name": names.get(x["channel"], ""), "model": x.get("typeInfo") or ""} for x in chans],
+                  disks, off)
+
+
+def store_reolink(host, chans, disks, clock_off):
+    now, seen, states = time.time(), [], {}
+    with Db() as c:
+        for x in chans:
+            old = c.execute("SELECT * FROM channels WHERE rec=? AND ch=?", (host, x["ch"])).fetchone()
+            if not old and not x["up"] and not x["name"]:
+                continue                    # an empty channel
+            title = x["name"] or (old["name"] if old else "")
+            dev = old["device_id"] if old else None
+            if dev is None or c.execute("SELECT 1 FROM devices WHERE id=?", (dev,)).fetchone() is None:
+                # its own address is hidden behind the recorder, so it is kept without one
+                dev = c.execute("INSERT INTO devices(vendor,name,first_seen) VALUES('Reolink',?,?)", (title, now)).lastrowid
+                log(c, dev, "new", f"First seen on recorder {host} channel {x['ch']}")
+            c.execute("INSERT INTO channels(rec,ch,name,model,vendor,enabled,device_id,updated) VALUES(?,?,?,?,'Reolink',1,?,?) "
+                      "ON CONFLICT(rec,ch) DO UPDATE SET name=excluded.name, model=excluded.model, device_id=excluded.device_id, updated=excluded.updated",
+                      (host, x["ch"], title, x["model"], dev, now))
+            if x["model"]:
+                c.execute("UPDATE devices SET model=? WHERE id=?", (x["model"], dev))
+            if c.execute("SELECT ip FROM devices WHERE id=?", (dev,)).fetchone()["ip"] is None:
+                seen.append((dev, x["up"]))
+            states[x["ch"]] = "Connected" if x["up"] else "Unconnect"
+        was = {k["name"]: k["ok"] for k in json.loads(c.execute("SELECT disks FROM recorders WHERE rec=?", (host,)).fetchone()["disks"])}
+        for k in disks:
+            if was.get(k["name"], True) != k["ok"]:
+                log(c, rec_dev(c, host), "disk", f"{k['name'].capitalize()} {'is healthy again' if k['ok'] else 'reports an error'}")
+        rec_set(c, host, disks=json.dumps(disks), clock_off=clock_off)
+    store_rec_state(host, states)
+    store_reachability(seen)
+
+
+GENERIC = re.compile(r"(ipc|nvr|channel ?\d*|cam(era)? ?\d*|)", re.I)
+
+
+def match_reolink():
+    """A camera that is also visible on the network tells UniFi its own name. When a real name (not
+    "Camera1") fits exactly one channel and one camera, they are the same camera."""
+    low = lambda x: (x or "").strip().lower()
+    with Db() as c:
+        free = [dict(r) for r in c.execute("SELECT * FROM devices WHERE ip IS NOT NULL AND kind='camera' AND mac LIKE 'ec:71:db:%' "
+                                           "AND id NOT IN (SELECT device_id FROM channels WHERE device_id IS NOT NULL)")]
+        hidden = [dict(r) for r in c.execute("SELECT ch.rec, ch.ch, ch.name, ch.device_id FROM channels ch JOIN devices d ON d.id=ch.device_id "
+                                             "JOIN recorders r ON r.rec=ch.rec WHERE r.type='reolink' AND d.ip IS NULL AND d.mac IS NULL")]
+        for d in free:
+            me = low(d["hostname"])
+            hit = [h for h in hidden if low(h["name"]) == me]
+            if GENERIC.fullmatch(me) or len(hit) != 1 or sum(low(x["hostname"]) == me for x in free) != 1:
+                continue
+            h = hit[0]
+            old = c.execute("SELECT * FROM devices WHERE id=?", (h["device_id"],)).fetchone()
+            for k in ("name", "location", "notes", "model"):
+                if old[k] and not d[k]:
+                    c.execute(f"UPDATE devices SET {k}=? WHERE id=?", (old[k], d["id"]))
+            c.execute("UPDATE channels SET device_id=? WHERE rec=? AND ch=?", (d["id"], h["rec"], h["ch"]))
+            c.execute("UPDATE history SET device_id=? WHERE device_id=?", (d["id"], old["id"]))
+            c.execute("DELETE FROM devices WHERE id=?", (old["id"],))
+            log(c, d["id"], "recorder", f"Recognised by its name as recorder {h['rec']} channel {h['ch']}")
+
+
 def why_failed(e):
+    if isinstance(e, ReolinkRefused):
+        return "It refuses the saved login"
     if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
         return "It refuses the saved login"
     if isinstance(e, OSError):
@@ -517,6 +701,10 @@ def store_protect(cams):
     store_reachability(seen)
 
 
+_site = {"nets": [], "clients": {}, "infra": set()}     # what UniFi knows about the networks
+CAM_BRANDS = re.compile(r"reolink|dahua|hikvision|uniview|amcrest|lorex|ezviz|axis comm|hanwha|vivotek|foscam", re.I)
+
+
 def poll_unifi(s):
     devs = unifi_get(s, "stat/device")
     active = unifi_get(s, "stat/sta")
@@ -525,6 +713,12 @@ def poll_unifi(s):
     except UnifiError:
         known = []
     store_unifi(devs, active, known)
+    try:
+        _site.update(nets=[n["ip_subnet"] for n in unifi_get(s, "rest/networkconf")
+                           if n.get("purpose") in ("corporate", "guest") and n.get("enabled", True) and n.get("ip_subnet")])
+    except UnifiError:
+        pass
+    _site.update(clients={u["ip"]: u for u in active if u.get("ip")}, infra={d.get("ip") for d in devs})
 
 
 def store_unifi(devs, active, known):
@@ -580,7 +774,8 @@ def store_unifi(devs, active, known):
             # only cameras we already know, by address or MAC; other clients are not our business
             if c.execute("SELECT 1 FROM devices WHERE mac=? OR (ip=? AND mac IS NULL)", (mac, ip)).fetchone() is None \
                     and not c.execute("SELECT 1 FROM channels WHERE ip=?", (ip,)).fetchone() \
-                    and not c.execute("SELECT 1 FROM devices WHERE ip=?", (ip,)).fetchone():
+                    and not c.execute("SELECT 1 FROM devices WHERE ip=?", (ip,)).fetchone() \
+                    and not CAM_BRANDS.search(str(u.get("oui") or "")):
                 continue
             dev = upsert(c, ip, mac)
             _fill_unifi(c, dev, u)
@@ -627,6 +822,8 @@ def _fill_unifi(c, dev, u):
     r = c.execute("SELECT name,vendor FROM devices WHERE id=?", (dev,)).fetchone()
     if not r["name"] and u.get("name"):
         c.execute("UPDATE devices SET name=? WHERE id=?", (u["name"], dev))
+    if u.get("hostname"):
+        c.execute("UPDATE devices SET hostname=? WHERE id=?", (str(u["hostname"])[:80], dev))
     if not r["vendor"] and u.get("oui"):
         c.execute("UPDATE devices SET vendor=? WHERE id=?", (u["oui"], dev))
 
@@ -697,9 +894,35 @@ def span(sec):
     return "less than a minute"
 
 
+def auto_nets():
+    """The recorders' networks and every local network UniFi knows."""
+    found = [h + "/24" for h in recorders() if re.match(r"^[\d.]+$", h)] + _site["nets"]
+    return sorted({str(ipaddress.ip_network(n, strict=False)) for n in found if valid_net(n)}, key=ipaddress.ip_network)
+
+
 def scan_nets(s):
-    nets = [x for x in re.split(r"[,\s]+", s.get("subnets", "")) if x]
-    return nets or sorted({str(ipaddress.ip_network(h + "/24", strict=False)) for h in recorders() if re.match(r"^[\d.]+$", h)})
+    extra = [str(ipaddress.ip_network(x, strict=False)) for x in re.split(r"[,\s]+", s.get("subnets", "")) if x]
+    return list(dict.fromkeys(auto_nets() + extra))
+
+
+def speaks_rtsp(ip):
+    try:
+        with socket.create_connection((ip, 554), timeout=4) as k:
+            k.settimeout(4)
+            k.sendall(f"OPTIONS rtsp://{ip}:554/ RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode())
+            return k.recv(200).startswith(b"RTSP/1.")
+    except OSError:
+        return False
+
+
+def looks_like_camera(ip, ports):
+    ports = set(ports)
+    if ports & {37777, 34567}:
+        return True
+    if 554 in ports and speaks_rtsp(ip):
+        return True
+    client = _site["clients"].get(ip)       # port 9000 alone is also used by other software
+    return 9000 in ports and (client is None or bool(CAM_BRANDS.search(str(client.get("oui") or ""))))
 
 
 def guess_vendor(ports):
@@ -711,22 +934,31 @@ def guess_vendor(ports):
 
 
 def scan(s):
+    if s["unifi_host"] and s["unifi_key"] and not _site["nets"]:
+        try:
+            poll_unifi(s)
+        except UnifiError:
+            pass
     for net in scan_nets(s):
+        _status["busy"] = f"Scanning {net} for cameras"
         out = subprocess.run(["nmap", "-n", "-T3", "--open", "-p", ",".join(map(str, CAM_PORTS)), "-oG", "-", net],
                              capture_output=True, text=True, timeout=900).stdout
-        with Db() as c:
-            for line in out.splitlines():
-                m = re.match(r"Host: ([\d.]+) .*Ports: (.*)", line)
-                if not m:
-                    continue
-                ip, ports = m.group(1), [int(x) for x in re.findall(r"(\d+)/open/", m.group(2))]
+        for line in out.splitlines():
+            m = re.match(r"Host: ([\d.]+) .*Ports: (.*)", line)
+            if not m or m.group(1) in _site["infra"]:
+                continue
+            ip, ports = m.group(1), [int(x) for x in re.findall(r"(\d+)/open/", m.group(2))]
+            with Db() as c:
                 known = c.execute("SELECT * FROM devices WHERE ip=?", (ip,)).fetchone()
-                if not known and not ({554, 37777, 34567, 9000} & set(ports)):
-                    continue       # printers, switches and so on
-                dev = upsert(c, ip)
+            if not known and not looks_like_camera(ip, ports):
+                continue           # printers, computers and so on
+            with Db() as c:
+                client = _site["clients"].get(ip) or {}
+                dev = upsert(c, ip, client.get("mac"))
+                if client:
+                    _fill_unifi(c, dev, client)
                 c.execute("UPDATE devices SET ports=? WHERE id=?", (",".join(map(str, ports)), dev))
-                if known is None or not known["vendor"]:
-                    c.execute("UPDATE devices SET vendor=? WHERE id=?", (guess_vendor(ports), dev))
+                c.execute("UPDATE devices SET vendor=? WHERE id=? AND vendor=''", (guess_vendor(ports), dev))
     _status["last_scan"] = time.time()
 
 
@@ -769,31 +1001,59 @@ def measure(url, secs=8):
             "fps": round((len(at) - 1) / d, 1), "kbps": int(size * 8 / 1000 / d), "gap": round(max(b - a for a, b in zip(at, at[1:])), 2)}
 
 
+def reo_setting(r, cred):
+    """Older Reolink recorders send a main stream that standard players cannot read. While the camera is
+    connected, show what the recorder is set to instead of reporting a fault. ok=2 means not measured."""
+    try:
+        st, enc = reo_get(r["rec"], cred, ("GetChannelstatus", {}), ("GetEnc", {"channel": r["ch"] - 1}))
+        if not any(x["channel"] == r["ch"] - 1 and x.get("online") for x in st["status"]):
+            return None
+        m = enc["Enc"]["mainStream"]
+        w, h = (int(x) for x in re.findall(r"\d+", m["size"])[:2])
+        return {"ok": 2, "codec": m.get("vType") or "", "w": w, "h": h, "fps": m.get("frameRate"), "kbps": m.get("bitRate")}
+    except (ReolinkRefused, OSError, ValueError, LookupError, TypeError):
+        return None
+
+
 def check_channel(r, cred):
     u, p = (urllib.parse.quote(x, safe="") for x in cred)
     out = {}
     for kind, sub in (("main", 0), ("sub", 1)):
-        q = measure(f"rtsp://{u}:{p}@{r['rec']}:554/cam/realmonitor?channel={r['ch']}&subtype={sub}")
+        base = f"rtsp://{u}:{p}@{r['rec']}:554/"
+        if r.get("type") == "reolink":
+            for codec in ("h264", "h265"):
+                q = measure(f"{base}{codec}Preview_{r['ch']:02d}_{kind}")
+                if q["ok"]:
+                    break
+            if not q["ok"] and kind == "main":
+                q = reo_setting(r, cred) or q
+        else:
+            q = measure(f"{base}cam/realmonitor?channel={r['ch']}&subtype={sub}")
         out[kind] = bool(q["ok"])
         with Db() as c:
             old = c.execute("SELECT ok FROM streams WHERE rec=? AND ch=? AND kind=?", (r["rec"], r["ch"], kind)).fetchone()
-            if old and old["ok"] != q["ok"]:
+            if old and bool(old["ok"]) != bool(q["ok"]):
                 log(c, r["device_id"], "stream", f"{r['rec']} channel {r['ch']}: {kind} stream {'works again' if q['ok'] else 'stopped sending video'}")
             c.execute("INSERT OR REPLACE INTO streams VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                       (r["rec"], r["ch"], kind, q["ok"], q.get("codec"), q.get("w"), q.get("h"), q.get("fps"), q.get("kbps"), q.get("gap"), time.time()))
     return out
 
 
-def quality():
-    recs = recorders()
+UNMEASURED = "WHERE ch.state='Connected' AND r.ok=1 AND NOT EXISTS (SELECT 1 FROM streams s WHERE s.rec=ch.rec AND s.ch=ch.ch)"
+
+
+def quality(missing=False):
+    recs = {**{h: v for h, v in reolinks(load_settings()).items() if v}, **recorders()}
     with Db() as c:
-        rows = [dict(r) for r in c.execute("SELECT rec,ch,device_id FROM channels ORDER BY rec,ch")]
+        rows = [dict(r) for r in c.execute("SELECT ch.rec,ch.ch,ch.device_id,r.type FROM channels ch LEFT JOIN recorders r ON r.rec=ch.rec "
+                                           + (UNMEASURED if missing else "") + " ORDER BY ch.rec,ch.ch")]
     for n, r in enumerate(rows):
         if r["rec"] not in recs or not load_settings()["enabled"]:
             continue
         _status["busy"] = f"Measuring streams: {n + 1} of {len(rows)}"
         check_channel(r, recs[r["rec"]])
-    _status["last_quality"] = time.time()
+    if not missing:
+        _status["last_quality"] = time.time()
 
 
 # ── Camera logins: each saved password is tried once per camera ───────────────
@@ -833,11 +1093,22 @@ def rtsp_login(ip, user, pw, timeout=6):
         return None
 
 
+def reolink_try(ip, cred):
+    try:
+        reo_login(ip, cred)
+        return True
+    except ReolinkRefused:
+        return False
+    except (OSError, ValueError, LookupError, AttributeError):
+        return None
+
+
 def try_logins(s):
     pws = [(i + 1, p) for i, p in enumerate(s["cam_pw"]) if p]
     tag = lambda p: hashlib.sha256(f"{s['cam_user']}\0{p}\0{s['salt']}".encode()).hexdigest()[:10]
     with Db() as c:
-        rows = [dict(r) for r in c.execute("SELECT id,ip,login,login_tried FROM devices WHERE online=1 AND kind='camera' AND ip IS NOT NULL")]
+        rows = [dict(r) for r in c.execute("SELECT id,ip,login,login_tried,ports,mac FROM devices WHERE online=1 AND ip IS NOT NULL AND "
+                                           "(kind='camera' OR ip IN (SELECT rec FROM recorders WHERE type='reolink'))")]
     for n, r in enumerate(rows):
         _status["busy"] = f"Trying camera passwords: {n + 1} of {len(rows)}"
         tried = [x for x in r["login_tried"].split(",") if x]
@@ -849,7 +1120,11 @@ def try_logins(s):
         for slot, p in pws:
             if tag(p) in tried:
                 continue           # never repeat a refused password: cameras lock after a few
-            ok = rtsp_login(r["ip"], s["cam_user"], p)
+            have = set(r["ports"].split(","))
+            if "554" not in have and "9000" in have and have & {"80", "443"}:
+                ok = reolink_try(r["ip"], (s["cam_user"], p))
+            else:
+                ok = rtsp_login(r["ip"], s["cam_user"], p)
             if ok is None:
                 result = result or "unknown"
                 break
@@ -875,6 +1150,8 @@ def reboot_plan(d, port, sw, others, now=None):
     now = now or time.time()
     if d["kind"] != "camera":
         return "", "Recorders are not restarted from here."
+    if not d["ip"] and not d["mac"]:
+        return "", "It is only reachable through its recorder, so its power cannot be switched from here."
     no = "It is on Wi-Fi, so it cannot be restarted from a switch port." if d.get("wifi") else "Its switch port is not known, so its power cannot be switched off and on."
     if port and sw:
         where = f"{sw['name']} port {port['idx']}"
@@ -1001,6 +1278,19 @@ def loop():
                     break
             note_recorder(h, err)
             _status["recorders"][h] = err
+        if slow:
+            guarded("Reolink devices", find_reolinks, s)
+        for h, cred in reolinks(s).items():
+            try:
+                if cred is None:
+                    raise ReolinkRefused()
+                poll_reolink(h, cred)
+                err = ""
+            except Exception as e:
+                err = why_failed(e)
+            note_recorder(h, err)
+            _status["recorders"][h] = err
+        guarded("Matching cameras", match_reolink)
         if s["unifi_host"] and s["unifi_key"]:
             try:
                 poll_unifi(s)
@@ -1029,7 +1319,7 @@ def loop():
 
 def job_loop():
     """Slow work, one thing at a time, apart from the 60-second checks."""
-    start = time.time()
+    start, last_new = time.time(), 0
     while True:
         time.sleep(3)
         s = load_settings()
@@ -1047,6 +1337,9 @@ def job_loop():
             _jobs["quality"] = False
             guarded("Stream check", quality)
             _status["last_quality"] = time.time()
+        elif time.time() - start > 120 and time.time() - last_new > 900:
+            last_new = time.time()
+            guarded("Stream check", quality, True)
         _status["busy"] = ""
 
 
@@ -1101,6 +1394,8 @@ def diagnose(d, port, sw, other, streams, loss, unlinked=()):
         if bad == ["main"]:
             return "warn", "Working, but its main stream sends no video."
         return "ok", "Working."
+    if not d["ip"] and not d["mac"]:
+        return "down", "Offline. The recorder lost this camera. We only see it through the recorder, so check its cable and power by hand."
     if not where and d["wifi"]:
         return "down", f"Offline. It is a Wi-Fi camera, last on {d['wifi']}. Check its power and the Wi-Fi signal."
     if not where:
@@ -1164,7 +1459,8 @@ def inventory():
         out.append({k: d[k] for k in ("id", "mac", "ip", "name", "location", "notes", "vendor", "model", "firmware", "kind",
                                       "online", "last_seen", "changed", "first_seen", "login", "wifi", "protect_state")} |
                    {"drops": drops.get(d["id"], 0), "recdrops": recdrops.get(d["id"], 0), "reboot": how, "reboot_text": plan,
-                    "rebooting": _reboots.get(d["id"]), "snap": snap_url(cam_id, d), "on_wall": bool(cam_id), "protect": bool(d["protect_id"]),
+                    "rebooting": _reboots.get(d["id"]), "snap": snap_url(cam_id, d, mine, recrows), "hostname": d["hostname"],
+                    "via": mine[0]["rec"] if mine and not d["ip"] and not d["mac"] else "", "on_wall": bool(cam_id), "protect": bool(d["protect_id"]),
                     "web": f"http://{d['ip']}" if d["ip"] and "80" in d["ports"].split(",") else ""} |
                    {"channels": mine, "level": level, "why": why, "sw_seen": d["sw_seen"],
                     "port": port and {"switch": sw["name"] if sw else "?", "switch_online": bool(sw and sw["online"]), "shared": port["macs"] > 1,
@@ -1194,7 +1490,7 @@ def inventory():
             level, why = "warn", f"{len(off)} of {len(mine)} cameras are not connected to it."
         else:
             level, why = ("ok", "Working.") if r["checked"] else ("unknown", "Not checked yet.")
-        recout.append({k: r[k] for k in ("rec", "ok", "model", "firmware", "clock_off", "feed", "checked")} |
+        recout.append({k: r[k] for k in ("rec", "type", "ok", "model", "firmware", "clock_off", "feed", "checked")} |
                       {"level": level, "why": why, "disks": disks, "id": d and d["id"], "name": d["name"] if d else h, "mac": d and d["mac"],
                        "port": d and d["port"], "drops": d["drops"] if d else 0, "connected": len(mine) - len(off),
                        "channels": [{"ch": x["ch"], "name": names.get(x["device_id"]) or x["name"], "ip": x["ip"], "id": x["device_id"], "state": x["state"],
@@ -1221,13 +1517,14 @@ def wall_cameras():
     return out
 
 
-def snap_url(cam_id, d):
+def snap_url(cam_id, d, mine, recrows):
     if cam_id:
         try:
             return f"/static/snapshots/{cam_id}.jpg?t={int(os.path.getmtime(f'{BASE}/static/snapshots/{cam_id}.jpg'))}"
         except OSError:
             pass
-    return f"/api/cameras/{d['id']}/picture?t={int(time.time() // 300)}" if d["protect_id"] and d["protect_state"] == "CONNECTED" else ""
+    live = any(x["state"] == "Connected" and recrows.get(x["rec"], {}).get("type") == "reolink" for x in mine)
+    return f"/api/cameras/{d['id']}/picture?t={int(time.time() // 300)}" if live or d["protect_id"] and d["protect_state"] == "CONNECTED" else ""
 
 
 # ── Web ───────────────────────────────────────────────────────────────────────
@@ -1237,7 +1534,7 @@ def public_settings():
             "key_set": s["unifi_key_set"],
             "has_protect_key": bool(s["protect_key"]), "protect_key_set": s["protect_key_set"],
             "has_access_key": bool(s["access_key"]), "access_key_set": s["access_key_set"], "cam_user": s["cam_user"], "has_pw": [bool(x) for x in s["cam_pw"]], "subnets": s["subnets"],
-            "subnets_auto": ", ".join(scan_nets(dict(s, subnets="")))}
+            "subnets_auto": ", ".join(auto_nets())}
 
 
 def valid_net(x):
@@ -1374,20 +1671,40 @@ def register(app, login_required, load_config, save_config):
         except UnifiError as e:
             return jsonify({"ok": False, "msg": str(e)}), 409
 
-    pictures = {}
+    pictures, picture_lock = {}, threading.Lock()
+
+    @bp.route("/api/cameras/<int:dev>/hide", methods=["POST"])
+    @login_required
+    def hide(dev):
+        b = json_body()
+        if not isinstance(b, dict) or not isinstance(b.get("hide"), bool):
+            return jsonify({"ok": False, "msg": "Bad request"}), 400
+        with Db() as c:
+            n = c.execute("UPDATE devices SET kind=? WHERE id=? AND kind=?", (*(("hidden", dev, "camera") if b["hide"] else ("camera", dev, "hidden")),)).rowcount
+        return jsonify({"ok": True}) if n else (jsonify({"ok": False, "msg": "That device cannot be changed."}), 400)
 
     @bp.route("/api/cameras/<int:dev>/picture")
     @login_required
     def picture(dev):
         with Db() as c:
             r = c.execute("SELECT protect_id FROM devices WHERE id=?", (dev,)).fetchone()
-        if not r or not r["protect_id"]:
+            reo = c.execute("SELECT ch.rec,ch.ch FROM channels ch JOIN recorders r ON r.rec=ch.rec WHERE r.type='reolink' AND ch.device_id=?", (dev,)).fetchone()
+        if not r or not (r["protect_id"] or reo):
             return "", 404
         if dev not in pictures or time.time() - pictures[dev][0] > 240:
+            s, data = load_settings(), None
             try:
-                pictures[dev] = (time.time(), protect(load_settings(), f"/cameras/{urllib.parse.quote(r['protect_id'])}/snapshot", raw=True))
-            except UnifiError:
+                if reo:
+                    cred = reolinks(s).get(reo["rec"])
+                    with picture_lock:      # one at a time: recorders are slow at this
+                        data = reo_picture(reo["rec"], cred, reo["ch"]) if cred else None
+                else:
+                    data = protect(s, f"/cameras/{urllib.parse.quote(r['protect_id'])}/snapshot", raw=True)
+            except (UnifiError, ReolinkRefused, OSError, ValueError, subprocess.SubprocessError):
+                pass
+            if not data:
                 return "", 502
+            pictures[dev] = (time.time(), data)
         return Response(pictures[dev][1], mimetype="image/jpeg", headers={"Cache-Control": "private, max-age=240"})
 
     @bp.route("/api/cameras/<int:dev>/add-to-wall", methods=["POST"])

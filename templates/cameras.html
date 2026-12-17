@@ -111,7 +111,10 @@ dialog h3{margin:0 0 .5rem}dialog .acts{justify-content:flex-end;margin-top:1rem
         <label>Password 3 <span id="p2s"></span><input id="p2" type="password" autocomplete="new-password"></label>
         <p class="note">Leave a box empty to keep what is saved. Each password is tried once per camera, so cameras do not lock.</p></div>
       <div><h3>Networks to scan</h3>
-        <label>Networks<input id="subnets"></label><p class="note" id="netnote"></p></div>
+        <p class="note" id="netnote"></p>
+        <label>Extra ranges, one per line<textarea id="subnets" rows="3" placeholder="192.168.10.0/24"></textarea></label>
+        <p class="note">Add a range when cameras are on a network that is not listed above. This PC must be able to reach it.</p></div>
+      <div id="hid" hidden><h3>Hidden devices</h3><div id="hidl"></div></div>
       <div class="acts"><button class="btn go" type="submit">Save settings</button></div>
     </form>
     <div class="set" style="margin-top:1.5rem"><div><h3>Run now</h3><div class="acts">
@@ -133,7 +136,7 @@ function api(u,b){return fetch(u,b===undefined?{}:{method:"POST",headers:{"Conte
   return r.json().then(function(j){if(!r.ok)throw new Error(j.msg||"Request failed");return j})})}
 function ago(t){if(!t)return"never";var s=Math.max(0,D.now-t);if(s<90)return"just now";if(s<5400)return Math.round(s/60)+" min ago";if(s<129600)return Math.round(s/3600)+" hours ago";return Math.round(s/86400)+" days ago"}
 function rate(b){return b>=1e6?(b/1e6).toFixed(1)+" Mbps":b>=1000?Math.round(b/1000)+" kbps":b>0?b+" bps":"none"}
-function name(d){return d.name||d.model||d.ip||d.mac}
+function name(d){return d.name||(/^[a-z][a-z _-]{3,}$/i.test(d.hostname||"")&&!/^(camera|ipcam)$/i.test(d.hostname)?d.hostname:"")||d.model||d.ip||d.mac||(d.channels&&d.channels[0]?"Channel "+d.channels[0].ch:"Camera")}
 function portText(p){return p?p.switch+", port "+p.idx:"Port not known"}
 function link(p){return p.up?(p.speed>=1000?p.speed/1000+" Gbps":p.speed+" Mbps"):"No link"}
 function poe(p){return !p.poe?"none":!p.poe_on?"Off":p.poe_w.toFixed(1)+" W"}
@@ -152,7 +155,7 @@ function render(){
   recs();ports();settings();
 }
 function cams(){
-  var cs=D.devices.filter(function(d){return d.kind!=="recorder"}),n={all:cs.length,down:0,warn:0,ok:0,unknown:0};
+  var cs=D.devices.filter(function(d){return d.kind==="camera"}),n={all:cs.length,down:0,warn:0,ok:0,unknown:0};
   cs.forEach(function(d){n[d.level]++});
   var box=$("sum"),q=$("q")?$("q").value:"",had=document.activeElement===$("q");
   if(!box.children.length){[["all","All"],["down","Offline"],["warn","Needs attention"],["ok","Working"]].forEach(function(x){
@@ -161,17 +164,17 @@ function cams(){
   [].forEach.call(box.querySelectorAll("button"),function(b){b.textContent=b.dataset.l+" "+n[b.dataset.f];b.setAttribute("aria-pressed",String(filter===b.dataset.f))});
   q=q.trim().toLowerCase();
   cs=cs.filter(function(d){return filter==="all"||d.level===filter}).filter(function(d){
-    return !q||[d.name,d.location,d.notes,d.ip,d.mac,d.model,d.vendor,portText(d.port),d.mac.replace(/:/g,""),d.channels.map(function(c){return c.rec+" channel "+c.ch+" "+c.name}).join(" ")].join(" ").toLowerCase().indexOf(q)>=0});
+    return !q||[d.name,d.location,d.notes,d.ip,d.mac,d.model,d.vendor,portText(d.port),(d.mac||"").replace(/:/g,""),d.hostname,d.channels.map(function(c){return c.rec+" channel "+c.ch+" "+c.name}).join(" ")].join(" ").toLowerCase().indexOf(q)>=0});
   cs.sort(function(a,b){return order[a.level]-order[b.level]||name(a).localeCompare(name(b),undefined,{numeric:true})});
   var L=$("list");L.textContent="";
   cs.forEach(function(d){
     var r=el("div","row "+d.level),b=el("button");b.setAttribute("aria-expanded",String(open===d.id));
     b.appendChild(el("span","dot"));b.appendChild(pic(d,"pic"));
-    var a=el("span");a.appendChild(el("div","nm",name(d)));a.appendChild(el("div","sub",[d.location,name(d)===d.ip?"":d.ip].filter(Boolean).join(", ")));a.appendChild(el("div","sub mono",d.mac||"MAC not known"));b.appendChild(a);
-    var p=el("span");p.appendChild(el("div","",d.port?portText(d.port):d.wifi?"Wi-Fi, "+d.wifi:portText(null)));
+    var a=el("span");a.appendChild(el("div","nm",name(d)));a.appendChild(el("div","sub",[d.location,name(d)===d.ip?"":d.ip].filter(Boolean).join(", ")));a.appendChild(el("div","sub mono",d.mac||(d.via?"IP and MAC hidden by the recorder":"MAC not known")));b.appendChild(a);
+    var p=el("span");p.appendChild(el("div","",d.port?portText(d.port):d.via?"Only known through recorder "+d.via:d.wifi?"Wi-Fi, "+d.wifi:portText(null)));
     if(d.port)p.appendChild(el("div","sub",link(d.port)+", PoE "+poe(d.port)+", traffic "+rate(d.port.rx_bps)));b.appendChild(p);
     var v=el("span");
-    d.channels.forEach(function(c){v.appendChild(el("div",down(c.state)?"bad":"",chText(c)));v.appendChild(el("div","sub",c.streams.length?c.streams.map(function(s){return (s.kind==="main"?"Main ":"Sub ")+(s.ok?s.w+"x"+s.h+" "+rate(s.kbps*1000):"no video")}).join(", "):"Video not measured yet"))});
+    d.channels.forEach(function(c){v.appendChild(el("div",down(c.state)?"bad":"",chText(c)));v.appendChild(el("div","sub",c.streams.length?c.streams.map(function(s){return (s.kind==="main"?"Main ":"Sub ")+(s.ok?s.w+"x"+s.h+" "+rate(s.kbps*1000)+(s.ok===2?" (setting)":""):"no video")}).join(", "):"Video not measured yet"))});
     if(d.protect)v.appendChild(el("div",d.protect_state==="CONNECTED"?"":"bad","UniFi Protect: "+(d.protect_state==="CONNECTED"?"connected":"not connected")));
     if(!d.channels.length&&!d.protect)v.appendChild(el("div","sub","Not on a recorder"));b.appendChild(v);
     var w=el("span");w.appendChild(el("div","why",d.why));
@@ -186,21 +189,21 @@ function down(st){return !!st&&st!=="Connected"}
 function stText(st){return !st?"not checked yet":st==="Connected"?"connected":st==="Connecting"?"connecting":"not connected"}
 function chText(c){return "Recorder "+c.rec+", channel "+c.ch+": "+stText(c.state)}
 function pic(d,c){var none=function(){return el("span",c+" none","No picture")};if(!d.snap)return none();
-  var i=el("img",c);i.src=d.snap;i.alt="Latest picture from "+name(d);i.onerror=function(){i.replaceWith(none())};return i}
+  var i=el("img",c);i.src=d.snap;i.alt="Latest picture from "+name(d);i.loading="lazy";i.onerror=function(){i.replaceWith(none())};return i}
 function ask(t,p,n,yes,go){$("askt").textContent=t;$("askp").textContent=p;$("askn").textContent=n;var y=$("askyes"),d=$("ask");y.textContent=yes;
   $("askno").onclick=function(){d.close()};y.onclick=function(){d.close();go()};d.showModal();$("askno").focus()}
 function dl(rows){var x=el("dl");rows.forEach(function(r){if(r[1]==null||r[1]==="")return;x.appendChild(el("dt","",r[0]));x.appendChild(el("dd","",r[1]))});return x}
 function detail(d){
   var w=el("div","det"),a=el("div"),p=d.port;
-  if(d.snap){var im=pic(d,"big");a.appendChild(im);var tm=/t=(\d{9,})/.exec(d.snap);a.appendChild(el("p","note",tm?"Picture from "+ago(+tm[1]):"Recent picture from UniFi Protect"))}
+  if(d.snap){var im=pic(d,"big");a.appendChild(im);var tm=/^\/static.*t=(\d{9,})/.exec(d.snap);a.appendChild(el("p","note",tm?"Picture from "+ago(+tm[1]):d.protect?"Recent picture from UniFi Protect":"Recent picture from the recorder"))}
   a.appendChild(el("h3","","Where it is"));
-  a.appendChild(dl([["Switch port",portText(p)+(p&&p.name&&!/^Port \d+$/.test(p.name)?" ("+p.name+")":"")],["Wi-Fi",d.wifi],["Link",p&&link(p)],["PoE power",p&&poe(p)],["From camera",p&&rate(p.rx_bps)],["Last activity",p&&ago(p.last_rx)],
-    ["Shared port",p&&p.shared?"Yes, more than one device is on this port":""],["IP address",d.ip],["MAC address",d.mac||"Not known yet"],["First seen",ago(d.first_seen)],["Last seen",ago(d.last_seen)],["Offline, last 7 days",d.drops+" times"]]));
+  a.appendChild(dl([["Switch port",d.via?"Only known through recorder "+d.via:portText(p)+(p&&p.name&&!/^Port \d+$/.test(p.name)?" ("+p.name+")":"")],["Wi-Fi",d.wifi],["Link",p&&link(p)],["PoE power",p&&poe(p)],["From camera",p&&rate(p.rx_bps)],["Last activity",p&&ago(p.last_rx)],
+    ["Shared port",p&&p.shared?"Yes, more than one device is on this port":""],["IP address",d.ip||(d.via?"Hidden by the recorder":"")],["MAC address",d.mac||(d.via?"Hidden by the recorder":"Not known yet")],["Network name",d.hostname],["First seen",ago(d.first_seen)],["Last seen",ago(d.last_seen)],["Offline, last 7 days",d.drops+" times"]]));
   w.appendChild(a);
   var b=el("div");b.appendChild(el("h3","","Camera and video"));
   var rows=[["Brand",d.vendor],["Model",d.model],["Firmware",d.firmware],["Password",d.login.indexOf("ok:")===0?"Password "+d.login.slice(3)+" works":d.login==="refused"?"None of the saved passwords work":d.login==="unknown"?"Could not be tested":""]];
   d.channels.forEach(function(c){rows.push(["Recorder",c.rec+", channel "+c.ch+(c.name?" ("+c.name+")":"")]);rows.push(["Recorder link",stText(c.state)+(d.recdrops?", dropped "+d.recdrops+" times in 7 days":"")]);
-    c.streams.forEach(function(s){rows.push([s.kind==="main"?"Main stream":"Sub stream",s.ok?[(s.codec||"").toUpperCase(),s.w+"x"+s.h,s.fps+" fps",rate(s.kbps*1000)].join(", ")+(s.gap>1?", choppy (gap "+s.gap+" s)":""):"No video"])})});
+    c.streams.forEach(function(s){rows.push([s.kind==="main"?"Main stream":"Sub stream",s.ok?[(s.codec||"").toUpperCase(),s.w+"x"+s.h,s.fps+" fps",rate(s.kbps*1000)].filter(Boolean).join(", ")+(s.ok===2?" (recorder setting, not measured)":"")+(s.gap>1?", choppy (gap "+s.gap+" s)":""):"No video"])})});
   if(!d.channels.length)rows.push(["Recorder","Not on a recorder"]);
   if(d.protect)rows.push(["UniFi Protect",d.protect_state==="CONNECTED"?"Connected":"Not connected"]);
   b.appendChild(dl(rows));w.appendChild(b);
@@ -211,6 +214,7 @@ function detail(d){
   if(d.protect&&d.vendor==="Ubiquiti"){var aw=el("button","btn",d.on_wall?"On this video wall":"Add to video wall");aw.disabled=d.on_wall||d.protect_state!=="CONNECTED";
     aw.onclick=function(){aw.disabled=true;api("/api/cameras/"+d.id+"/add-to-wall",{}).then(function(j){toast(j.msg);load()}).catch(function(x){aw.disabled=false;toast(x.message,true)})};ar.appendChild(aw)}
   if(d.web){var wl=el("a","btn","Open camera page");wl.href=d.web;wl.target="_blank";wl.rel="noopener noreferrer";ar.appendChild(wl)}
+  if(!d.channels.length&&!d.protect){var hd=el("button","btn","Not a camera, hide it");hd.onclick=function(){api("/api/cameras/"+d.id+"/hide",{hide:true}).then(function(){open=null;toast("Hidden. You can bring it back in Settings.");load()}).catch(function(x){toast(x.message,true)})};ar.appendChild(hd)}
   ac.appendChild(ar);ac.appendChild(el("p","note",d.rebooting?d.rebooting.text:d.reboot_text));b.appendChild(ac);
   var f=el("form");f.appendChild(el("h3","","Your notes"));
   [["name","Name"],["location","Location in the store"],["notes","Notes"]].forEach(function(x){var l=el("label","",x[1]),i=el(x[0]==="notes"?"textarea":"input");i.name=x[0];i.value=d[x[0]];l.appendChild(i);f.appendChild(l)});
@@ -226,11 +230,11 @@ function recs(){var R=$("recs"),y=R.scrollTop;R.textContent="";
     x.appendChild(el("div","why",r.why));
     var f=dl([["IP address",r.rec],["MAC address",r.mac||"Not known yet"],["Switch port",portText(r.port)],["Link",r.port&&link(r.port)],["Video coming in",r.port&&rate(r.port.tx_bps)],["Model",r.model],["Firmware",r.firmware],
       ["Cameras connected",r.connected+" of "+r.channels.length],["Disks",r.disks.map(function(k){return k.name.replace("/dev/","")+" "+(k.total/1e12).toFixed(1)+" TB "+(k.ok?"healthy":"ERROR")}).join(", ")||"None reported"],
-      ["Clock",r.clock_off==null?"":Math.abs(r.clock_off)<=5?"Correct":Math.abs(r.clock_off)+" s "+(r.clock_off>0?"ahead":"behind")],["Live events",r.feed?"Subscribed":"Not connected"],["Offline, last 7 days",r.drops+" times"],["Last checked",ago(r.checked)]]);f.className="facts";x.appendChild(f);
+      ["Clock",r.clock_off==null?"":Math.abs(r.clock_off)<=5?"Correct":(Math.abs(r.clock_off)<120?Math.abs(r.clock_off)+" s ":Math.round(Math.abs(r.clock_off)/60)+" min ")+(r.clock_off>0?"ahead":"behind")],["Live events",r.type==="reolink"?"Not used for Reolink; checked every minute":r.feed?"Subscribed":"Not connected"],["Offline, last 7 days",r.drops+" times"],["Last checked",ago(r.checked)]]);f.className="facts";x.appendChild(f);
     var tw=el("div","tw"),t=el("table"),hd=el("tr");["Channel","Camera","IP address","Connection","Main stream","Sub stream"].forEach(function(c){hd.appendChild(el("th","",c))});t.appendChild(hd);
-    r.channels.forEach(function(c){var tr=el("tr");tr.appendChild(el("td","n",c.ch));var td=el("td"),l=el("button","lnk",c.name||c.ip);l.onclick=function(){showCam(c.id)};td.appendChild(c.id?l:document.createTextNode(c.name||c.ip));tr.appendChild(td);
-      tr.appendChild(el("td","n",c.ip));tr.appendChild(el("td",down(c.state)?"bad":"",stText(c.state)));
-      ["main","sub"].forEach(function(k){var s=c.streams.filter(function(q){return q.kind===k})[0];tr.appendChild(el("td","n"+(s&&!s.ok?" bad":""),!s?"not measured":s.ok?s.w+"x"+s.h+", "+s.fps+" fps, "+rate(s.kbps*1000):"no video"))});t.appendChild(tr)});
+    r.channels.forEach(function(c){var tr=el("tr");tr.appendChild(el("td","n",c.ch));var td=el("td"),l=el("button","lnk",c.name||c.ip||"Channel "+c.ch);l.onclick=function(){showCam(c.id)};td.appendChild(c.id?l:document.createTextNode(c.name||c.ip||""));tr.appendChild(td);
+      tr.appendChild(el("td","n",c.ip||"hidden"));tr.appendChild(el("td",down(c.state)?"bad":"",stText(c.state)));
+      ["main","sub"].forEach(function(k){var s=c.streams.filter(function(q){return q.kind===k})[0];tr.appendChild(el("td","n"+(s&&!s.ok?" bad":""),!s?"not measured":s.ok?s.w+"x"+s.h+", "+s.fps+" fps, "+rate(s.kbps*1000)+(s.ok===2?" (setting)":""):"no video"))});t.appendChild(tr)});
     tw.appendChild(t);x.appendChild(tw);R.appendChild(x)});
   if(!D.recorders.length)R.appendChild(el("p","note","Recorders appear after the first check."))}
 function ports(){var t=$("ptab");t.textContent="";
@@ -241,7 +245,10 @@ function settings(){var s=D.settings;
   $("protectnote").textContent=s.has_protect_key?"A separate Protect key is saved (added "+ago(s.protect_key_set)+").":"Leave empty to use the UniFi key above. Paste one here only if Protect needs its own.";
   $("accessnote").textContent=(s.has_access_key?"A key is saved (added "+ago(s.access_key_set)+").":"No key saved. Create one in the UniFi Access settings (API Token).")+" Video from the door readers comes through Protect, so it works without this key.";
   s.has_pw.forEach(function(h,i){$("p"+i+"s").textContent=h?"(saved)":"(empty)"});
-  $("netnote").textContent="Leave empty to use the recorders' networks"+(s.subnets_auto?": "+s.subnets_auto:"")+".";
+  $("netnote").textContent=s.subnets_auto?"Found on their own and always scanned: "+s.subnets_auto+".":"No network is known yet. It is learned from the recorders and UniFi.";
+  var hs=D.devices.filter(function(d){return d.kind==="hidden"}),hl=$("hidl");$("hid").hidden=!hs.length;hl.textContent="";
+  hs.forEach(function(d){var r=el("div","acts"),b=el("button","btn","Show again");r.style.alignItems="center";r.style.marginBottom=".4rem";b.type="button";r.appendChild(el("span","",name(d)+(d.ip&&name(d)!==d.ip?", "+d.ip:"")));
+    b.onclick=function(){api("/api/cameras/"+d.id+"/hide",{hide:false}).then(load).catch(function(x){toast(x.message,true)})};r.appendChild(b);hl.appendChild(r)});
   if(formLoaded)return;formLoaded=true;$("enabled").checked=s.enabled;["unifi_host","unifi_site","cam_user","subnets"].forEach(function(k){$(k).value=s[k]})}
 $("form").onsubmit=function(e){e.preventDefault();
   api("/api/cameras/settings",{enabled:$("enabled").checked,unifi_host:$("unifi_host").value,unifi_site:$("unifi_site").value,unifi_key:$("unifi_key").value,protect_key:$("protect_key").value,access_key:$("access_key").value,cam_user:$("cam_user").value,cam_pw:[$("p0").value,$("p1").value,$("p2").value],subnets:$("subnets").value})
