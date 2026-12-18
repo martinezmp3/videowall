@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS recorders(
   clock_off REAL, disks TEXT DEFAULT '[]', feed INTEGER DEFAULT 0, checked REAL);
 CREATE TABLE IF NOT EXISTS history(ts REAL, device_id INTEGER, kind TEXT, text TEXT);
 CREATE INDEX IF NOT EXISTS history_dev ON history(device_id, ts);
+CREATE TABLE IF NOT EXISTS heal(key TEXT PRIMARY KEY, since REAL, tries INTEGER, last REAL, alerted INTEGER, day TEXT,
+  daytries INTEGER, times TEXT);
+CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, device_id INTEGER, title TEXT, text TEXT, result TEXT);
 """
 
 _db_lock = threading.RLock()
@@ -97,7 +100,9 @@ def init_db():
 
 DEFAULTS = {"enabled": False, "unifi_host": "", "unifi_site": "default", "unifi_key": "", "unifi_key_set": 0,
             "protect_key": "", "protect_key_set": 0, "access_key": "", "access_key_set": 0,
-            "cam_user": "admin", "cam_pw": ["", "", ""], "subnets": "", "salt": ""}
+            "cam_user": "admin", "cam_pw": ["", "", ""], "subnets": "", "salt": "",
+            "auto_restart": False, "site_name": "", "alert_webhook": "", "protect_alarm": "",
+            "mqtt_host": "", "mqtt_port": 1883, "mqtt_user": "", "mqtt_pw": "", "mqtt_topic": "videowall/alerts", "mqtt_tls": False}
 
 
 def load_settings():
@@ -1181,7 +1186,7 @@ def find_plan(dev):
         return (dict(d), *reboot_plan(dict(d), port and dict(port), sw and dict(sw), [dict(o) for o in others]))
 
 
-def reboot(dev):
+def reboot(dev, auto=False):
     """Returns a sentence for the person who pressed the button. Raises UnifiError when it did not happen."""
     s = load_settings()
     with _reboot_lock:
@@ -1202,7 +1207,7 @@ def reboot(dev):
                 raise UnifiError(f"The camera did not accept the restart. {why_failed(e)}.")
         _reboots[dev] = {"ts": time.time(), "state": "restarting", "text": "Restarting now."}
         with Db() as c:
-            log(c, dev, "reboot", "Restarted by hand, " + ("by switching its port power off and on" if how == "poe" else "over the network"))
+            log(c, dev, "reboot", ("Restarted automatically because it stayed down, " if auto else "Restarted by hand, ") + ("by switching its port power off and on" if how == "poe" else "over the network"))
     threading.Thread(target=watch_reboot, args=(d,), daemon=True).start()
     return "Restart sent. It usually takes one to two minutes."
 
@@ -1238,6 +1243,272 @@ def watch_reboot(d, sleep=time.sleep):
             log(c, dev, "reboot", text)
     _reboots[dev].update(state=state, text=text, done=time.time())
     _wake.set()
+
+
+# ── Self-healing and alerts ───────────────────────────────────────────────────
+# A camera that stays down is restarted at most HEAL_MAX times a day, only through the same safe plan
+# as the Restart button. If it does not come back, or cannot be restarted, the admins get one alert.
+HEAL_AFTER = 120           # seconds a camera is down (after being marked offline) before anything is done
+HEAL_LOSS_AFTER = 300      # seconds of video loss reported by its recorder
+HEAL_RETRY = 600           # seconds between the first and the second restart
+HEAL_MAX = 2               # restarts per camera per day
+REC_ALERT_AFTER = 900      # seconds a recorder is down before an alert
+MASS = 3                   # more cameras than this going down within MASS_WINDOW: no restarts, one alert
+MASS_WINDOW = 600
+_alert_lock = threading.Lock()
+
+
+def fmt_time(t):
+    return time.strftime("%b %d, %I:%M %p", time.localtime(t)).replace(" 0", " ")
+
+
+def page_url():
+    """This video wall's camera page, as seen from the store's network."""
+    host = load_settings()["unifi_host"] or "192.168.1.1"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.connect((urllib.parse.urlsplit(host if "//" in host else "//" + host).hostname, 9))
+            return f"http://{u.getsockname()[0]}/cameras"
+    except OSError:
+        return f"http://{socket.gethostname()}/cameras"
+
+
+def mqtt_publish(host, port, user, pw, topic, payload, tls=False, timeout=10):
+    """Publish one message (MQTT 3.1.1, QoS 0). Small on purpose: no extra package on the video wall."""
+    def s(b):
+        b = b.encode() if isinstance(b, str) else b
+        return len(b).to_bytes(2, "big") + b
+
+    def length(n):
+        out = b""
+        while True:
+            d, n = n % 128, n // 128
+            out += bytes([d | (0x80 if n else 0)])
+            if not n:
+                return out
+    flags = 0x02 | (0x80 if user else 0) | (0x40 if user and pw else 0)
+    var = s("MQTT") + bytes([4, flags]) + (30).to_bytes(2, "big")
+    body = s(f"videowall-{socket.gethostname()}-{os.getpid()}") + (s(user) if user else b"") + (s(pw) if user and pw else b"")
+    sock = socket.create_connection((host, int(port)), timeout)
+    try:
+        if tls:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE   # brokers on a store network use their own certificate
+            sock = ctx.wrap_socket(sock, server_hostname=host)
+        sock.sendall(bytes([0x10]) + length(len(var + body)) + var + body)
+        ack = b""
+        while len(ack) < 4:
+            got = sock.recv(4 - len(ack))
+            if not got:
+                raise OSError("the broker closed the connection")
+            ack += got
+        if ack[0] != 0x20:
+            raise OSError("the broker gave an unexpected answer")
+        if ack[3]:
+            raise OSError({4: "the broker refused the user name or password", 5: "the broker refused the login"}.get(ack[3], f"the broker refused the connection (code {ack[3]})"))
+        msg = s(topic) + payload
+        sock.sendall(bytes([0x30]) + length(len(msg)) + msg + b"\xe0\x00")
+    finally:
+        sock.close()
+
+
+def post_json(url, data, timeout=15):
+    req = urllib.request.Request(url, data=json.dumps(data).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "User-Agent": "videowall-camera-helper"})
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    with op.open(req, timeout=timeout) as r:
+        r.read(2000)
+
+
+def deliver(s, payload):
+    """Send to every channel that is set up. Returns {channel: 'sent' or the reason it failed}."""
+    out = {}
+    if s["alert_webhook"]:
+        try:
+            post_json(s["alert_webhook"], payload)
+            out["app"] = "sent"
+        except urllib.error.HTTPError as e:
+            out["app"] = f"the address answered with error {e.code}"
+        except Exception as e:
+            out["app"] = f"not sent ({getattr(e, 'reason', None) or type(e).__name__})"
+    if s["mqtt_host"]:
+        try:
+            mqtt_publish(s["mqtt_host"], s["mqtt_port"], s["mqtt_user"], s["mqtt_pw"], s["mqtt_topic"] or "videowall/alerts",
+                         json.dumps(payload).encode(), s["mqtt_tls"])
+            out["mqtt"] = "sent"
+        except Exception as e:
+            out["mqtt"] = f"not sent ({e if isinstance(e, OSError) and str(e) else type(e).__name__})"
+    if s["protect_alarm"]:
+        try:
+            protect(s, f"/alarm-manager/webhook/{urllib.parse.quote(s['protect_alarm'])}", "POST", raw=True)
+            out["unifi"] = "sent"
+        except Exception as e:
+            out["unifi"] = f"not sent ({e})"
+    return out
+
+
+def alert(kind, title, text, dev=None, extra=None, wait=False):
+    """Store the alert for the page and the app, and send it out. kind: down, back, mass, recorder, test."""
+    s = load_settings()
+    site = s["site_name"].strip()
+    now = time.time()
+    payload = {"site": site, "kind": kind, "title": (site + ": " if site else "") + title, "message": text,
+               "time": int(now), "time_text": fmt_time(now), "url": page_url(), **(extra or {})}
+    with Db() as c:
+        cur = c.execute("INSERT INTO alerts(ts,kind,device_id,title,text,result) VALUES(?,?,?,?,?,?)", (now, kind, dev, payload["title"], text, "{}"))
+        aid = cur.lastrowid
+        if dev:
+            log(c, dev, "alert", "Alert sent to the admins: " + title)
+
+    def send():
+        with _alert_lock:
+            res = deliver(s, payload)
+        with Db() as c:
+            c.execute("UPDATE alerts SET result=? WHERE id=?", (json.dumps(res), aid))
+        return res
+    if wait:
+        return send()
+    threading.Thread(target=send, daemon=True).start()
+    return None
+
+
+def cam_title(d):
+    ch = d["channels"][0] if d["channels"] else None
+    name = d["name"] or (ch and ch["name"]) or d["ip"] or "Camera"
+    bits = [x for x in (d["ip"] if d["ip"] != name else "", ch and f"recorder {ch['rec']}, channel {ch['ch']}") if x]
+    return name, f"{name} ({'; '.join(bits)})" if bits else name
+
+
+def cam_extra(d):
+    ch = d["channels"][0] if d["channels"] else None
+    return {"camera": {"name": d["name"], "ip": d["ip"], "mac": d["mac"], "recorder": ch and ch["rec"], "channel": ch and ch["ch"],
+                       "switch": d["port"] and d["port"]["switch"], "port": d["port"] and d["port"]["idx"]}}
+
+
+def heal_rows():
+    with Db() as c:
+        return {r["key"]: dict(r) for r in c.execute("SELECT * FROM heal")}
+
+
+def heal_save(row):
+    with Db() as c:
+        c.execute("INSERT OR REPLACE INTO heal(key,since,tries,last,alerted,day,daytries,times) VALUES(?,?,?,?,?,?,?,?)",
+                  tuple(row[k] for k in ("key", "since", "tries", "last", "alerted", "day", "daytries", "times")))
+
+
+def heal_drop(key):
+    with Db() as c:
+        c.execute("DELETE FROM heal WHERE key=?", (key,))
+
+
+def heal(s, now=None, restart=None):
+    """One pass: restart cameras that stay down, alert when that does not help. Called every minute."""
+    now = now or time.time()
+    restart = restart or (lambda dev: reboot(dev, auto=True))
+    devs, _, recs = inventory()
+    rows = heal_rows()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    seen = set()
+    bad = {}
+    for d in devs:
+        if d["kind"] != "camera":
+            continue
+        loss = d["online"] and any(ch.get("videoloss") for ch in d["channels"])
+        if d["level"] == "down" or loss:
+            bad[f"cam:{d['id']}"] = (d, "loss" if loss and d["level"] != "down" else "down")
+    # cameras that went down together point to a switch, power or network problem
+    fresh = [k for k, (d, _) in bad.items() if (rows.get(k) or {}).get("since", (d["changed"] or now) if d["level"] == "down" else now) > now - MASS_WINDOW]
+    group = [k for k in (rows.get("mass") or {}).get("times", "").split(",") if k]
+    mass = len(fresh) > MASS or sum(k in bad for k in group) > MASS    # stays on while most of that group is still down
+    if mass and not rows.get("mass"):
+        names = ", ".join(cam_title(bad[k][0])[0] for k in fresh[:12])
+        alert("mass", f"{len(fresh)} cameras went down at the same time",
+              f"{len(fresh)} cameras stopped working within {MASS_WINDOW // 60} minutes: {names}. "
+              "This looks like a switch, power or network problem, so no camera was restarted automatically. "
+              "Check the switches and the power first.", extra={"cameras": len(fresh)})
+        heal_save({"key": "mass", "since": now, "tries": 0, "last": 0, "alerted": 1, "day": today, "daytries": 0, "times": ",".join(fresh)})
+    if mass:
+        seen.add("mass")
+    for key, (d, why_kind) in bad.items():
+        seen.add(key)
+        row = rows.get(key)
+        if not row or not row["since"]:      # a new problem; a row with since=0 only keeps today's restart count
+            row = {"key": key, "since": min(now, d["changed"] or now) if why_kind == "down" else now, "tries": 0, "last": 0,
+                   "alerted": 0, "day": today, "daytries": row["daytries"] if row and row["day"] == today else 0, "times": ""}
+        if row["day"] != today:
+            row.update(day=today, daytries=0)
+        wait = HEAL_AFTER if why_kind == "down" else HEAL_LOSS_AFTER
+        if now - row["since"] < wait or row["alerted"]:
+            heal_save(row)
+            continue
+        busy = (d.get("rebooting") or {}).get("state") == "restarting"
+        can = d["reboot"] and s["auto_restart"] and not mass and row["daytries"] < HEAL_MAX
+        if busy:
+            pass
+        elif can and (row["tries"] == 0 or now - row["last"] >= HEAL_RETRY):
+            try:
+                restart(d["id"])
+                row.update(tries=row["tries"] + 1, daytries=row["daytries"] + 1, last=now,
+                           times=", ".join(x for x in (row["times"], fmt_time(now).split(", ")[1]) if x))
+            except Exception as e:
+                row["error"] = str(e)
+                can = False
+        if not busy and not can and (row["tries"] == 0 or now - row["last"] >= HEAL_RETRY) and not (mass and not row["tries"]):
+            name, full = cam_title(d)
+            what = "stopped answering" if why_kind == "down" else "sends no video (its recorder reports video loss)"
+            lines = [f"Camera: {full}"]
+            if d["port"]:
+                lines.append(f"Location: {d['port']['switch']}, port {d['port']['idx']}")
+            lines.append(f"Problem: it {what} since {fmt_time(row['since'])}.")
+            if row["tries"]:
+                lines.append(f"Done automatically: port power turned off and on {row['tries']} time{'s' if row['tries'] > 1 else ''} "
+                             f"({row['times']}). It did not come back.")
+            elif not s["auto_restart"]:
+                lines.append("Not restarted: automatic restart is turned off in Settings.")
+            elif row["daytries"] >= HEAL_MAX:
+                lines.append(f"Not restarted: it was already restarted {HEAL_MAX} times today.")
+            else:
+                lines.append("Not restarted: " + (row.get("error") or d["reboot_text"]))
+            lines.append(f"What to check: {d['why']}")
+            alert("down", f"Camera not recovered: {name}", "\n".join(lines), d["id"],
+                  {**cam_extra(d), "since": int(row["since"]), "tries": row["tries"]})
+            row["alerted"] = 1
+        row.pop("error", None)
+        heal_save(row)
+    for r in recs:
+        if r["level"] != "down":
+            continue
+        key = f"rec:{r['rec']}"
+        seen.add(key)
+        row = rows.get(key) or {"key": key, "since": now, "tries": 0, "last": 0, "alerted": 0, "day": today, "daytries": 0, "times": ""}
+        if not row["alerted"] and now - row["since"] >= REC_ALERT_AFTER:
+            alert("recorder", f"Recorder not answering: {r['rec']}",
+                  f"Recorder: {r['name']} ({r['rec']}, {r['model'] or 'model unknown'})\n"
+                  f"Problem: not answering since {fmt_time(row['since'])}.\n"
+                  f"Its {len(r['channels'])} cameras may not be recording. Recorders are never restarted automatically.\n"
+                  f"What to check: {r['why']}", r["id"], {"recorder": r["rec"], "since": int(row["since"])})
+            row["alerted"] = 1
+        heal_save(row)
+    byid = {f"cam:{d['id']}": d for d in devs}
+    for key, row in rows.items():
+        if key in seen:
+            continue
+        d = byid.get(key)
+        if row["alerted"] and key == "mass":
+            alert("back", "Cameras are working again", "The group of cameras that went down together is working again.")
+        elif row["alerted"] and d:
+            name, full = cam_title(d)
+            alert("back", f"Camera back online: {name}",
+                  f"Camera: {full}\nWorking again since {fmt_time(now)}, after {span(now - row['since'])}.", d["id"], cam_extra(d))
+        elif row["alerted"] and key.startswith("rec:"):
+            alert("back", f"Recorder answering again: {key[4:]}", f"Recorder {key[4:]} answers again, after {span(now - row['since'])}.")
+        elif row["tries"] and d:
+            with Db() as c:
+                log(c, d["id"], "reboot", f"Working again after the automatic restart (down {span(now - row['since'])}).")
+        if key.startswith("cam:") and row["day"] == time.strftime("%Y-%m-%d", time.localtime(now)) and row["daytries"]:
+            heal_save({**row, "since": 0, "tries": 0, "alerted": 0, "times": "", "last": row["last"]})   # keep today's count
+            continue
+        heal_drop(key)
 
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
@@ -1312,6 +1583,7 @@ def loop():
         else:
             _status.update(protect="", protect_ok=None)
         guarded("Reachability", poll_reachability)
+        guarded("Automatic restart and alerts", heal, s)
         _status["last_poll"] = time.time()
         _wake.wait(POLL)
         _wake.clear()
@@ -1354,6 +1626,7 @@ def prune_loop():
     while True:
         with Db() as c:
             c.execute("DELETE FROM history WHERE ts<?", (time.time() - 400 * 86400,))
+            c.execute("DELETE FROM alerts WHERE ts<?", (time.time() - 400 * 86400,))
         time.sleep(86400)
 
 
@@ -1534,7 +1807,11 @@ def public_settings():
             "key_set": s["unifi_key_set"],
             "has_protect_key": bool(s["protect_key"]), "protect_key_set": s["protect_key_set"],
             "has_access_key": bool(s["access_key"]), "access_key_set": s["access_key_set"], "cam_user": s["cam_user"], "has_pw": [bool(x) for x in s["cam_pw"]], "subnets": s["subnets"],
-            "subnets_auto": ", ".join(auto_nets())}
+            "subnets_auto": ", ".join(auto_nets()),
+            "auto_restart": s["auto_restart"], "site_name": s["site_name"], "protect_alarm": s["protect_alarm"],
+            "has_webhook": bool(s["alert_webhook"]), "webhook_host": urllib.parse.urlsplit(s["alert_webhook"]).netloc if s["alert_webhook"] else "",
+            "mqtt_host": s["mqtt_host"], "mqtt_port": s["mqtt_port"], "mqtt_user": s["mqtt_user"], "has_mqtt_pw": bool(s["mqtt_pw"]),
+            "mqtt_topic": s["mqtt_topic"], "mqtt_tls": s["mqtt_tls"]}
 
 
 def valid_net(x):
@@ -1543,6 +1820,40 @@ def valid_net(x):
     except ValueError:
         return False
     return n.version == 4 and n.is_private and n.prefixlen >= 22
+
+
+def alert_settings(s, b):
+    """Check and copy the alert settings. Returns an error sentence, or ''."""
+    url = str(b.get("alert_webhook") or "").strip()
+    if url and not re.fullmatch(r"https?://[^\s/]+(/\S*)?", url):
+        return "The app address should start with http:// or https://"
+    alarm = str(b.get("protect_alarm") or "").strip()
+    if alarm and not re.fullmatch(r"[A-Za-z0-9_\-]{4,120}", alarm):
+        return "The UniFi alarm webhook ID should be letters, numbers and dashes only (the last part of its trigger address)."
+    host = str(b.get("mqtt_host") or "").strip()
+    if host and not re.fullmatch(r"[A-Za-z0-9.\-]{1,200}", host):
+        return "The MQTT broker should be an address like 192.168.1.10"
+    try:
+        port = int(b.get("mqtt_port") or 1883)
+        assert 0 < port < 65536
+    except (ValueError, AssertionError):
+        return "The MQTT port should be a number like 1883"
+    topic = str(b.get("mqtt_topic") or "videowall/alerts").strip()
+    if not re.fullmatch(r"[^#+\s]{1,200}", topic):
+        return "The MQTT topic cannot contain spaces, # or +"
+    if url:
+        s["alert_webhook"] = url
+    elif b.get("clear_webhook"):
+        s["alert_webhook"] = ""
+    if b.get("alarm_from_form"):
+        s["protect_alarm"] = alarm
+    s.update(auto_restart=bool(b.get("auto_restart")), site_name=str(b.get("site_name") or "").strip()[:80], mqtt_host=host,
+             mqtt_port=port, mqtt_user=str(b.get("mqtt_user") or "").strip()[:120], mqtt_topic=topic, mqtt_tls=bool(b.get("mqtt_tls")))
+    if b.get("mqtt_pw"):
+        s["mqtt_pw"] = str(b["mqtt_pw"])[:200]
+    elif b.get("clear_mqtt_pw") or not s["mqtt_user"]:
+        s["mqtt_pw"] = ""
+    return ""
 
 
 def register(app, login_required, load_config, save_config):
@@ -1623,6 +1934,10 @@ def register(app, login_required, load_config, save_config):
                 s[name], s[name + "_set"] = key, time.time()
             elif name in (b.get("clear_keys") or []):
                 s[name], s[name + "_set"] = "", 0
+        if "auto_restart" in b:
+            err = alert_settings(s, b)
+            if err:
+                return jsonify({"ok": False, "msg": err}), 400
         for i, p in enumerate((b.get("cam_pw") or [])[:3]):
             if p:
                 s["cam_pw"][i] = str(p)[:120]
@@ -1657,6 +1972,34 @@ def register(app, login_required, load_config, save_config):
             return jsonify({"ok": True, "msg": f"Connected. {sum(1 for x in d if x.get('port_table'))} switches found."})
         except UnifiError as e:
             return jsonify({"ok": False, "msg": str(e)}), 400
+
+    @bp.route("/api/cameras/alerts")
+    @login_required
+    def alerts():
+        """Recent alerts, newest first. ?since=<unix time> gives only newer ones (for the phone app)."""
+        try:
+            since = float(request.args.get("since") or 0)
+        except ValueError:
+            since = 0
+        with Db() as c:
+            rows = [dict(r) for r in c.execute("SELECT id,ts,kind,device_id,title,text,result FROM alerts WHERE ts>? ORDER BY ts DESC LIMIT 50", (since,))]
+            open_ = [dict(r) for r in c.execute("SELECT key,since,tries,alerted FROM heal WHERE since>0")]
+        for r in rows:
+            r["result"] = json.loads(r["result"] or "{}")
+        return jsonify({"alerts": rows, "open": open_, "auto_restart": load_settings()["auto_restart"]})
+
+    @bp.route("/api/cameras/alert-test", methods=["POST"])
+    @login_required
+    def alert_test():
+        if json_body() is None:
+            return jsonify({"ok": False, "msg": "Bad request"}), 400
+        s = load_settings()
+        if not (s["alert_webhook"] or s["mqtt_host"] or s["protect_alarm"]):
+            return jsonify({"ok": False, "msg": "Save at least one place to send alerts first."}), 400
+        res = alert("test", "Test alert", "This is a test from the video wall camera helper. Alerts reach you here.", wait=True)
+        names = {"app": "Phone app", "mqtt": "MQTT", "unifi": "UniFi Protect"}
+        msg = ". ".join(f"{names[k]}: {v}" for k, v in res.items())
+        return jsonify({"ok": all(v == "sent" for v in res.values()), "msg": msg}), 200
 
     @bp.route("/api/cameras/<int:dev>/reboot", methods=["POST"])
     @login_required

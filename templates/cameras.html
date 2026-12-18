@@ -89,7 +89,7 @@ dialog h3{margin:0 0 .5rem}dialog .acts{justify-content:flex-end;margin-top:1rem
   <section id="set" hidden>
     <form class="set" id="form" autocomplete="off">
       <div><label class="chk"><input type="checkbox" id="enabled"> Camera helper on</label>
-        <p class="note">Turn it on at one video wall per site. It watches and records. A camera is restarted only when somebody presses Restart and confirms.</p></div>
+        <p class="note">Turn it on at one video wall per site. It watches and records. Cameras are restarted only by the Restart button, or automatically when that is turned on below.</p></div>
       <div><h3>UniFi Network</h3>
         <label>Gateway address<input id="unifi_host" placeholder="192.168.1.1" inputmode="url"></label>
         <label>Site<input id="unifi_site" placeholder="default"></label>
@@ -114,6 +114,23 @@ dialog h3{margin:0 0 .5rem}dialog .acts{justify-content:flex-end;margin-top:1rem
         <p class="note" id="netnote"></p>
         <label>Extra ranges, one per line<textarea id="subnets" rows="3" placeholder="192.168.10.0/24"></textarea></label>
         <p class="note">Add a range when cameras are on a network that is not listed above. This PC must be able to reach it.</p></div>
+      <div><h3>Automatic restart</h3>
+        <label class="chk"><input type="checkbox" id="auto_restart"> Restart a camera automatically when it stays down</label>
+        <p class="note">After a camera is offline for about 5 minutes, or its recorder reports video loss for 5 minutes, its switch port power is turned off and on. If it is still down 10 minutes later it gets one more try, and no more than 2 a day. Ports that feed a switch, access point, door hub, recorder or more than one device are never touched. When more than 3 cameras go down together nothing is restarted: that points to a switch, power or network problem, and the admins get one alert instead.</p></div>
+      <div><h3>Alerts to admins</h3>
+        <p class="note">An alert goes out when a camera does not come back after the restarts, cannot be restarted from here, when many cameras go down together, or when a recorder stops answering for 15 minutes. A second message follows when it works again.</p>
+        <label>Site name shown in alerts<input id="site_name" placeholder="Store name"></label>
+        <label>Phone app address <span class="sub" id="hooks"></span><input id="alert_webhook" type="password" autocomplete="off" placeholder="https://..."></label>
+        <p class="note">Each alert is sent here as JSON (title, message, camera, port, time, page address). Leave empty to keep the saved one. <button type="button" class="lnk" id="hookx" hidden>Remove the saved address</button></p>
+        <label>UniFi Protect alarm webhook ID<input id="protect_alarm" autocomplete="off" placeholder="last part of the trigger address"></label>
+        <p class="note">In UniFi Protect, Alarm Manager, create an alarm with Webhook as the trigger and a notification to the admins as the action. Paste the ID from its trigger address here. It uses the Protect key above. UniFi shows its own alarm text, so the details are on this page.</p>
+        <label>MQTT broker<input id="mqtt_host" placeholder="192.168.1.10" inputmode="url"></label>
+        <label>MQTT port<input id="mqtt_port" inputmode="numeric" placeholder="1883"></label>
+        <label>MQTT user<input id="mqtt_user" autocomplete="off"></label>
+        <label>MQTT password <span class="sub" id="mqpws"></span><input id="mqtt_pw" type="password" autocomplete="new-password"></label>
+        <label>MQTT topic<input id="mqtt_topic" placeholder="videowall/alerts"></label>
+        <label class="chk"><input type="checkbox" id="mqtt_tls"> Use TLS (usually port 8883)</label>
+        <div class="acts"><button type="button" class="btn" id="atest">Send test alert</button></div></div>
       <div id="hid" hidden><h3>Hidden devices</h3><div id="hidl"></div></div>
       <div class="acts"><button class="btn go" type="submit">Save settings</button></div>
     </form>
@@ -121,6 +138,7 @@ dialog h3{margin:0 0 .5rem}dialog .acts{justify-content:flex-end;margin-top:1rem
       <button class="btn" data-job="scan">Scan network</button>
       <button class="btn" data-job="quality">Measure streams</button>
       <button class="btn" data-job="logins">Try camera passwords</button></div></div></div>
+    <div class="set" style="margin-top:1.5rem"><div><h3>Recent alerts</h3><div id="alist"><p class="note">Loading…</p></div></div></div>
   </section>
 </main>
 <dialog id="ask"><h3 id="askt"></h3><p id="askp"></p><p class="note" id="askn"></p><div class="acts"><button class="btn" id="askno">Cancel</button><button class="btn red" id="askyes"></button></div></dialog>
@@ -249,14 +267,30 @@ function settings(){var s=D.settings;
   var hs=D.devices.filter(function(d){return d.kind==="hidden"}),hl=$("hidl");$("hid").hidden=!hs.length;hl.textContent="";
   hs.forEach(function(d){var r=el("div","acts"),b=el("button","btn","Show again");r.style.alignItems="center";r.style.marginBottom=".4rem";b.type="button";r.appendChild(el("span","",name(d)+(d.ip&&name(d)!==d.ip?", "+d.ip:"")));
     b.onclick=function(){api("/api/cameras/"+d.id+"/hide",{hide:false}).then(load).catch(function(x){toast(x.message,true)})};r.appendChild(b);hl.appendChild(r)});
-  if(formLoaded)return;formLoaded=true;$("enabled").checked=s.enabled;["unifi_host","unifi_site","cam_user","subnets"].forEach(function(k){$(k).value=s[k]})}
+  $("hooks").textContent=s.has_webhook?"(saved: "+s.webhook_host+")":"(none)";$("hookx").hidden=!s.has_webhook;$("mqpws").textContent=s.has_mqtt_pw?"(saved)":"(empty)";
+  if(formLoaded)return;formLoaded=true;$("enabled").checked=s.enabled;$("auto_restart").checked=s.auto_restart;$("mqtt_tls").checked=s.mqtt_tls;
+  ["unifi_host","unifi_site","cam_user","subnets","site_name","protect_alarm","mqtt_host","mqtt_port","mqtt_user","mqtt_topic"].forEach(function(k){$(k).value=s[k]==null?"":s[k]})}
+function alertsList(){api("/api/cameras/alerts").then(function(j){var L=$("alist");L.textContent="";
+  var names={app:"phone app",mqtt:"MQTT",unifi:"UniFi"};
+  if(!j.alerts.length)L.appendChild(el("p","note","No alerts yet."));
+  j.alerts.slice(0,15).forEach(function(a){var x=el("div","");x.style.borderBottom="1px solid var(--line)";x.style.padding=".5rem 0";
+    x.appendChild(el("b",a.kind==="back"?"":a.kind==="test"?"":"bad",a.title));x.appendChild(el("div","note",new Date(a.ts*1000).toLocaleString()));
+    var p=el("div","",a.text);p.style.whiteSpace="pre-line";x.appendChild(p);
+    var r=Object.keys(a.result).map(function(k){return names[k]+" "+a.result[k]}).join(", ");
+    x.appendChild(el("div","note"+(/not sent|error/.test(r)?" bad":""),r?"Delivery: "+r:"Delivery: no place to send it is set up"));L.appendChild(x)})}).catch(function(){})}
 $("form").onsubmit=function(e){e.preventDefault();
-  api("/api/cameras/settings",{enabled:$("enabled").checked,unifi_host:$("unifi_host").value,unifi_site:$("unifi_site").value,unifi_key:$("unifi_key").value,protect_key:$("protect_key").value,access_key:$("access_key").value,cam_user:$("cam_user").value,cam_pw:[$("p0").value,$("p1").value,$("p2").value],subnets:$("subnets").value})
-  .then(function(){["unifi_key","protect_key","access_key","p0","p1","p2"].forEach(function(k){$(k).value=""});toast("Settings saved.");load()}).catch(function(x){toast(x.message,true)})};
+  saveForm()};
+var clearHook=false;$("hookx").onclick=function(){clearHook=true;saveForm()};
+function saveForm(){
+  api("/api/cameras/settings",{auto_restart:$("auto_restart").checked,site_name:$("site_name").value,alert_webhook:$("alert_webhook").value,clear_webhook:clearHook,
+    protect_alarm:$("protect_alarm").value,alarm_from_form:true,mqtt_host:$("mqtt_host").value,mqtt_port:$("mqtt_port").value,mqtt_user:$("mqtt_user").value,
+    mqtt_pw:$("mqtt_pw").value,mqtt_topic:$("mqtt_topic").value,mqtt_tls:$("mqtt_tls").checked,enabled:$("enabled").checked,unifi_host:$("unifi_host").value,unifi_site:$("unifi_site").value,unifi_key:$("unifi_key").value,protect_key:$("protect_key").value,access_key:$("access_key").value,cam_user:$("cam_user").value,cam_pw:[$("p0").value,$("p1").value,$("p2").value],subnets:$("subnets").value})
+  .then(function(){clearHook=false;["unifi_key","protect_key","access_key","p0","p1","p2","alert_webhook","mqtt_pw"].forEach(function(k){$(k).value=""});toast("Settings saved.");load()}).catch(function(x){clearHook=false;toast(x.message,true)})}
+$("atest").onclick=function(){var b=this;b.disabled=true;toast("Sending…");api("/api/cameras/alert-test",{}).then(function(j){toast(j.msg,!j.ok);alertsList()}).catch(function(x){toast(x.message,true)}).then(function(){b.disabled=false})};
 [].forEach.call(document.querySelectorAll("[data-test]"),function(b){b.onclick=function(){b.disabled=true;api("/api/cameras/unifi-test",{app:b.dataset.test}).then(function(j){toast(j.msg)}).catch(function(x){toast(x.message,true)}).then(function(){b.disabled=false})}});
 [].forEach.call(document.querySelectorAll("[data-job]"),function(b){b.onclick=function(){api("/api/cameras/run",{job:b.dataset.job}).then(function(){toast("Started. Progress shows at the top.");setTimeout(load,4000)}).catch(function(x){toast(x.message,true)})}});
 [].forEach.call(document.querySelectorAll("[data-t]"),function(b){b.onclick=function(){[].forEach.call(document.querySelectorAll("[data-t]"),function(x){x.setAttribute("aria-selected",String(x===b));$(x.dataset.t).hidden=x!==b})}});
-function load(){return api("/api/cameras").then(function(j){D=j;render()}).catch(function(x){toast("Could not load: "+x.message,true)})}
+function load(){alertsList();return api("/api/cameras").then(function(j){D=j;render()}).catch(function(x){toast("Could not load: "+x.message,true)})}
 load();setInterval(function(){if(!document.hidden)load()},15000);
 })();
 </script>
