@@ -617,6 +617,9 @@ def unifi_req(s, path, key, method="GET", body=None, app="UniFi", raw=False, por
             data = r.read()
             return data if raw else (json.loads(data) if data.strip() else {})
     except urllib.error.HTTPError as e:
+        if e.code == 422 and b"not-supplying-power" in e.read(2000):
+            raise UnifiError("UniFi cannot switch the port off and on because it is not giving any power right now: "
+                             "nothing on it is drawing power.")
         if e.code in (401, 403):
             raise UnifiError(f"{app} refused the API key. Create a fresh one and paste it in Settings.")
         if e.code == 429:
