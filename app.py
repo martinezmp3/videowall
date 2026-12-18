@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-import os, re, io, signal as _signal, subprocess, socket, yaml, psutil, hashlib, secrets, json, smtplib, threading, shutil
+import os, re, io, signal as _signal, subprocess, socket, yaml, psutil, hashlib, hmac, secrets, json, smtplib, threading, shutil
+import ssl, urllib.request
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.mime.text import MIMEText
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, send_file
 from functools import wraps
@@ -28,6 +29,52 @@ else:
     Path(SECRET_FILE).write_text(key); os.chmod(SECRET_FILE, 0o600)
     app.secret_key = key
 
+# ── Several video walls behind one address ────────────────
+# One wall can show another one's pages under a path such as /left (nginx passes them through).
+# Those requests carry a shared secret, so the other wall trusts the login done on the main address.
+PROXY_SECRET_FILE = "/opt/videowall/.proxy_secret"
+# each wall keeps its own login cookie, so two walls on one address never overwrite each other's login
+app.config.update(SESSION_COOKIE_NAME="vw_" + (re.sub(r"[^A-Za-z0-9]", "", socket.gethostname()) or "session"),
+                  SESSION_COOKIE_SAMESITE="Lax", PERMANENT_SESSION_LIFETIME=timedelta(days=30))
+
+
+def proxy_secret():
+    try:
+        return Path(PROXY_SECRET_FILE).read_text().strip()
+    except OSError:
+        return ""
+
+
+class _Passthrough:
+    def __init__(self, wsgi):
+        self.wsgi = wsgi
+
+    def __call__(self, env, start):
+        got, sec = env.pop("HTTP_X_VW_PROXY", ""), proxy_secret()
+        prefix = env.pop("HTTP_X_FORWARDED_PREFIX", "")
+        if got and len(sec) >= 32 and hmac.compare_digest(got, sec):
+            env["vw.trusted"] = True
+            if re.fullmatch(r"/[a-z0-9-]{1,30}", prefix):
+                env["SCRIPT_NAME"] = prefix
+        return self.wsgi(env, start)
+
+
+app.wsgi_app = _Passthrough(app.wsgi_app)
+
+
+def portal():
+    """The 'portal' block of config.yml: the main address and the walls shown there. Empty when not used."""
+    try:
+        p = load_config().get("portal") or {}
+    except Exception:
+        return {}
+    return p if isinstance(p, dict) and p.get("host") else {}
+
+
+def on_portal(p=None):
+    p = p if p is not None else portal()
+    return bool(p) and request.host.split(":")[0].lower() == str(p["host"]).lower()
+
 def load_config():
     with open(CONFIG_PATH) as f:
         return yaml.safe_load(f)
@@ -41,7 +88,9 @@ def hash_pw(pw): return hashlib.sha256(pw.encode()).hexdigest()
 def login_required(f):
     @wraps(f)
     def d(*a,**kw):
-        if not session.get('logged_in'): return redirect(url_for('login'))
+        if not (session.get('logged_in') or request.environ.get('vw.trusted')):
+            back = request.full_path.rstrip('?') if request.method == 'GET' and not request.path.startswith('/api/') else None
+            return redirect(url_for('login', next=back))
         return f(*a,**kw)
     return d
 
@@ -79,15 +128,23 @@ def take_snap_bg(cam_id, url):
 # ── Auth ──────────────────────────────────────────────────
 @app.route('/login', methods=['GET','POST'])
 def login():
+    if request.environ.get('vw.trusted'):
+        return redirect(url_for('layout_page'))     # passed through from the main address: already logged in there
     if request.method == 'POST':
         cfg = load_config()
         if hash_pw(request.form.get('password','')) == cfg.get('system',{}).get('admin_password_hash',''):
-            session['logged_in'] = True; return redirect(url_for('layout_page'))
+            session['logged_in'] = True; session.permanent = True
+            nxt = request.args.get('next', '')
+            if re.fullmatch(r"/(?![/\\])[^\s]*", nxt):
+                return redirect(nxt)
+            return redirect(url_for('screens_page') if on_portal() else url_for('layout_page'))
         flash('Invalid password')
     return render_template('login.html')
 
 @app.route('/logout')
 def logout():
+    if request.environ.get('vw.trusted'):
+        return redirect('/logout')                   # log out on the main address, which holds the login
     session.clear(); return redirect(url_for('login'))
 
 # ── Pages ─────────────────────────────────────────────────
@@ -120,12 +177,15 @@ def reload_display():
 
 
 @app.route('/')
+@app.route('/layout')
 @login_required
 def layout_page():
     """Landing page: drag-and-drop layout editor."""
     client_ip = request.remote_addr or ''
     if client_ip.startswith('10.42.'):
-        return redirect('/wifi-setup')
+        return redirect(url_for('wifi_setup_page'))
+    if request.path == '/' and not request.environ.get('vw.trusted') and on_portal():
+        return redirect(url_for('screens_page'))
     return render_template('layout.html', hostname=socket.gethostname())
 
 @app.route('/dashboard')
@@ -133,7 +193,7 @@ def layout_page():
 def dashboard():
     client_ip = request.remote_addr or ''
     if client_ip.startswith('10.42.'):
-        return redirect('/wifi-setup')
+        return redirect(url_for('wifi_setup_page'))
     return render_template('dashboard.html', cfg=load_config(), sys=sysinfo())
 
 @app.route('/config')
@@ -143,7 +203,7 @@ def config_page():
     # simplified WiFi-setup page — only WiFi + SSH needed, not the full config UI.
     client_ip = request.remote_addr or ''
     if client_ip.startswith('10.42.'):
-        return redirect('/wifi-setup')
+        return redirect(url_for('wifi_setup_page'))
     return render_template('config.html', cfg=load_config())
 
 @app.route('/wifi-setup')
@@ -2099,6 +2159,67 @@ def layout_live():
         return resp
     except Exception as e:
         return jsonify({'ok': False, 'msg': str(e)}), 500
+
+
+# ── Main page for several walls (the "portal") ────────────
+@app.context_processor
+def _nav_context():
+    """The bar at the top of every page that links the walls together."""
+    p = portal()
+    if not p:
+        return {"vw_nav": []}
+    base = "" if on_portal(p) else f"https://{p['host']}"
+    items = [("Home", "/screens")]
+    for w in p.get("walls") or []:
+        items.append((str(w.get("name") or "Wall"), (str(w.get("path") or "") + "/") if w.get("path") else "/layout"))
+    items.append(("Cameras", "/cameras"))
+    root = request.script_root
+    cur = None if base else (root + "/") if root else "/screens" if request.path == "/screens" else \
+        "/cameras" if request.path.startswith("/cameras") else "/layout" if request.path in ("/", "/layout") else None
+    return {"vw_nav": [{"name": n, "url": base + u, "current": u == cur} for n, u in items]}
+
+
+@app.route('/screens')
+@login_required
+def screens_page():
+    p = portal()
+    if not p:
+        return redirect(url_for('layout_page'))
+    return render_template('screens.html', title=p.get("title") or "Video walls", hostname=socket.gethostname())
+
+
+@app.route('/api/portal/auth')
+def portal_auth():
+    """For nginx: may this browser see the other walls? 204 yes, 401 no."""
+    return ('', 204) if session.get('logged_in') else ('', 401)
+
+
+@app.route('/api/portal/walls')
+@login_required
+def portal_walls():
+    p = portal()
+    ctx = ssl.create_default_context()
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE      # the walls use their own certificates
+    out = []
+    for w in p.get("walls") or []:
+        check, ok = str(w.get("check") or ""), True
+        if re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:\d+)?", check):
+            try:
+                op = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
+                with op.open(check + "/login", timeout=4) as r:
+                    ok = r.status == 200
+            except Exception:
+                ok = False
+        out.append({"name": str(w.get("name") or "Wall"), "url": (str(w.get("path")) + "/") if w.get("path") else "/layout",
+                    "note": str(w.get("note") or ""), "online": ok, "here": not w.get("path")})
+    cams = None
+    try:
+        if camhelper.load_settings()["enabled"]:
+            devs = [d for d in camhelper.inventory()[0] if d["kind"] == "camera"]
+            cams = {"total": len(devs), "down": sum(d["level"] == "down" for d in devs), "warn": sum(d["level"] == "warn" for d in devs)}
+    except Exception:
+        cams = None
+    return jsonify({"walls": out, "cameras": cams})
 
 
 # ── Camera helper (cameras.db, /cameras) ──────────────────

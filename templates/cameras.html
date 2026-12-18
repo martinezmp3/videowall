@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+{% include "_vw.html" %}
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Cameras — VideoWall</title>
@@ -77,7 +78,8 @@ dialog h3{margin:0 0 .5rem}dialog .acts{justify-content:flex-end;margin-top:1rem
 </style>
 </head>
 <body>
-<div class="top"><b>Cameras</b><span class="sub">{{ hostname }}</span><a class="btn" href="/">Video wall</a></div>
+{% include "_vwnav.html" %}
+<div class="top"><b>Cameras</b><span class="sub">{{ hostname }}</span><a class="btn" href="{{ url_for('layout_page') }}">Video wall</a></div>
 <main>
   <div class="tabs" role="tablist">
     <button role="tab" data-t="cams" aria-selected="true">Cameras</button>
@@ -162,7 +164,7 @@ var $=function(i){return document.getElementById(i)};
 function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
 function toast(m,err){var t=$("toast");t.textContent=m;t.className="toast"+(err?" err":"");t.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(function(){t.hidden=true},err?7000:3000)}
 function api(u,b){return fetch(u,b===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}).then(function(r){
-  if(r.redirected&&/\/login/.test(r.url)){location.href="/login";throw new Error("Logged out")}
+  if(r.redirected&&/\/login/.test(r.url)){location.href=vwUrl("/login");throw new Error("Logged out")}
   return r.json().then(function(j){if(!r.ok)throw new Error(j.msg||"Request failed");return j})})}
 function ago(t){if(!t)return"never";var s=Math.max(0,D.now-t);if(s<90)return"just now";if(s<5400)return Math.round(s/60)+" min ago";if(s<129600)return Math.round(s/3600)+" hours ago";return Math.round(s/86400)+" days ago"}
 function rate(b){return b>=1e6?(b/1e6).toFixed(1)+" Mbps":b>=1000?Math.round(b/1000)+" kbps":b>0?b+" bps":"none"}
@@ -219,7 +221,7 @@ function down(st){return !!st&&st!=="Connected"}
 function stText(st){return !st?"not checked yet":st==="Connected"?"connected":st==="Connecting"?"connecting":"not connected"}
 function chText(c){return "Recorder "+c.rec+", channel "+c.ch+": "+stText(c.state)}
 function pic(d,c){var none=function(){return el("span",c+" none","No picture")};if(!d.snap)return none();
-  var i=el("img",c);i.src=d.snap;i.alt="Latest picture from "+name(d);i.loading="lazy";i.onerror=function(){i.replaceWith(none())};return i}
+  var i=el("img",c);i.src=vwUrl(d.snap);i.alt="Latest picture from "+name(d);i.loading="lazy";i.onerror=function(){i.replaceWith(none())};return i}
 function ask(t,p,n,yes,go){$("askt").textContent=t;$("askp").textContent=p;$("askn").textContent=n;var y=$("askyes"),d=$("ask");y.textContent=yes;
   $("askno").onclick=function(){d.close()};y.onclick=function(){d.close();go()};d.showModal();$("askno").focus()}
 function dl(rows){var x=el("dl");rows.forEach(function(r){if(r[1]==null||r[1]==="")return;x.appendChild(el("dt","",r[0]));x.appendChild(el("dd","",r[1]))});return x}
@@ -283,7 +285,7 @@ function settings(){var s=D.settings;
   if(formLoaded)return;formLoaded=true;$("enabled").checked=s.enabled;$("auto_restart").checked=s.auto_restart;$("mqtt_tls").checked=s.mqtt_tls;
   ["unifi_host","unifi_site","cam_user","subnets","site_name","protect_alarm","mqtt_host","mqtt_port","mqtt_user","mqtt_topic"].forEach(function(k){$(k).value=s[k]==null?"":s[k]})}
 function b64key(s){s=s.replace(/-/g,"+").replace(/_/g,"/");s+="===".slice((s.length+3)%4);var r=atob(s),a=new Uint8Array(r.length);for(var i=0;i<r.length;i++)a[i]=r.charCodeAt(i);return a}
-var pushInfo=null,canPush="serviceWorker" in navigator&&"PushManager" in window&&"Notification" in window;
+var pushInfo=null,canPush=!window.VW_BASE&&"serviceWorker" in navigator&&"PushManager" in window&&"Notification" in window;
 if(canPush)navigator.serviceWorker.register("/sw.js").catch(function(){});
 function phones(){api("/api/cameras/push").then(function(j){pushInfo=j;var L=$("phones");L.textContent="";
   var ios=/iPhone|iPad/.test(navigator.userAgent),home=navigator.standalone===true||matchMedia("(display-mode: standalone)").matches;

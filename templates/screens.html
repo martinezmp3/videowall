@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+{% include "_vw.html" %}
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{{ title }}</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/cameras-icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="{{ title }}">
+<meta name="theme-color" content="#0b0f14">
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--text:#e6edf3;--muted:#9aa4ae;--accent:#58a6ff;--green:#3fb950;--amber:#d29922;--red:#f85149}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;padding-bottom:env(safe-area-inset-bottom)}
+header{padding:1.2rem 1rem .4rem;max-width:900px;margin:0 auto;display:flex;align-items:baseline;gap:1rem}
+header h1{font-size:1.4rem;margin:0;flex:1}header a{color:var(--muted);font-size:.9rem}
+main{max-width:900px;margin:0 auto;padding:.6rem 1rem 1.5rem;display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:.9rem}
+a.card{display:block;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1.1rem 1.2rem;color:inherit;text-decoration:none;min-height:120px}
+a.card:hover,a.card:focus-visible{border-color:var(--accent);outline:none}
+.card h2{margin:0 0 .25rem;font-size:1.15rem}.card .sub{color:var(--muted);font-size:.88rem}
+.st{display:flex;align-items:center;gap:.45rem;margin-top:.8rem;font-size:.9rem;font-weight:600}
+.dot{width:10px;height:10px;border-radius:50%;background:#6e7681}.up .dot{background:var(--green)}.down .dot{background:var(--red)}.warn .dot{background:var(--amber)}
+.down{color:#ff938a}
+</style>
+</head>
+<body>
+{% include "_vwnav.html" %}
+<header><h1>{{ title }}</h1><a href="{{ url_for('logout') }}">Log out</a></header>
+<main id="list"><p class="sub">Loading…</p></main>
+<script>
+(function(){"use strict";
+function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
+function st(cls,text){var s=el("div","st "+cls);s.appendChild(el("span","dot"));s.appendChild(el("span","",text));return s}
+function card(url,name,sub,s){var a=el("a","card");a.href=url;a.appendChild(el("h2","",name));if(sub)a.appendChild(el("div","sub",sub));a.appendChild(s);return a}
+function load(){fetch("/api/portal/walls",{cache:"no-store"}).then(function(r){if(r.status===401){location.href="/login?next=/screens";throw 0}return r.json()}).then(function(j){
+  var L=document.getElementById("list");L.textContent="";
+  j.walls.forEach(function(w){L.appendChild(card(w.url,w.name,w.note||"Layout, camera tiles, apply to the TVs",w.online?st("up","Online"):st("down","Not reachable")))});
+  var c=j.cameras;
+  L.appendChild(card("/cameras","Cameras","Cameras, recorders, switch ports, alerts",
+    !c?st("","Camera helper is off"):c.down?st("down",c.down+" offline of "+c.total):c.warn?st("warn",c.warn+" need attention, "+(c.total-c.warn)+" working"):st("up","All "+c.total+" working")));
+}).catch(function(){})}
+load();setInterval(function(){if(!document.hidden)load()},30000);
+})();
+</script>
+</body>
+</html>

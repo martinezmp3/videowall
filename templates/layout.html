@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+{% include "_vw.html" %}
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Layout — VideoWall</title>
@@ -94,6 +95,7 @@ body.dragging{cursor:grabbing}
 </style>
 </head>
 <body>
+{% include "_vwnav.html" %}
 <div class="top">
   <div class="brand"><b>VideoWall</b><small>{{ hostname }}</small></div>
   <span class="dirty" id="dirty" hidden>Unsaved changes</span>
@@ -105,10 +107,10 @@ body.dragging{cursor:grabbing}
       <button id="reloadtv">Reload TVs</button>
       <button id="snapbtn">Refresh camera pictures</button>
       <hr>
-      <a href="/cameras">Cameras and ports</a>
-      <a href="/dashboard">Status</a>
-      <a href="/config">Settings</a>
-      <a href="/logout">Logout</a>
+      <a href="{{ request.script_root }}/cameras">Cameras and ports</a>
+      <a href="{{ request.script_root }}/dashboard">Status</a>
+      <a href="{{ request.script_root }}/config">Settings</a>
+      <a href="{{ request.script_root }}/logout">Logout</a>
     </div>
   </div>
 </div>
@@ -148,7 +150,7 @@ function toast(msg, err){
 }
 function api(url, opt){
   return fetch(url, Object.assign({credentials:"same-origin"}, opt || {})).then(function(r){
-    if (r.redirected && /\/login/.test(r.url)) { location.href = "/login"; throw new Error("Logged out"); }
+    if (r.redirected && /\/login/.test(r.url)) { location.href = vwUrl("/login"); throw new Error("Logged out"); }
     return r.json().then(function(j){ if (!r.ok) throw new Error(j.msg || "Request failed"); return j; });
   });
 }
@@ -169,7 +171,7 @@ window.addEventListener("beforeunload", function(e){ if (isDirty()) { e.preventD
 
 function thumb(camId){
   var c = S.cams[camId];
-  if (c && c.snap) { var i = document.createElement("img"); i.src = c.snap; i.alt = ""; i.draggable = false; return i; }
+  if (c && c.snap) { var i = document.createElement("img"); i.src = vwUrl(c.snap); i.alt = ""; i.draggable = false; return i; }
   var d = document.createElement("div"); d.className = "noimg"; d.textContent = c ? "No picture yet" : "Camera removed"; return d;
 }
 function usedOn(camId){
@@ -363,7 +365,7 @@ $("menu").addEventListener("click", function(e){ if (e.target.closest("button,a"
 
 // ── Live picture and thumbnails ──────────────────────────────────────────────
 var liveTimer = null;
-function loadLive(){ if ($("live").open) $("liveimg").src = "/api/layout/live?t=" + Date.now(); }
+function loadLive(){ if ($("live").open) $("liveimg").src = vwUrl("/api/layout/live?t=" + Date.now()); }
 $("live").addEventListener("toggle", function(){ if (this.open) loadLive(); });
 $("livebtn").onclick = loadLive;
 $("reloadtv").onclick = function(){

@@ -1,0 +1,4 @@
+<script>window.VW_BASE={{ request.script_root|tojson }};(function(B){
+window.vwUrl=function(u){return B&&typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u!==B&&u.indexOf(B+"/")!==0?B+u:u};
+if(!B)return;var f=window.fetch;if(f)window.fetch=function(u,o){return f.call(this,typeof u==="string"?vwUrl(u):u,o)};
+var op=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=vwUrl(u);return op.apply(this,arguments)}})(window.VW_BASE);</script>

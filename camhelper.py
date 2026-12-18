@@ -2141,7 +2141,10 @@ def register(app, login_required, load_config, save_config):
 
     @bp.route("/manifest.webmanifest")
     def manifest():
-        return Response(json.dumps({"name": f"Cameras {socket.gethostname()}", "short_name": "Cameras", "start_url": "/cameras",
+        p = (load_config() or {}).get("portal") or {}
+        main = isinstance(p, dict) and p.get("host") and request.host.split(":")[0].lower() == str(p["host"]).lower()
+        title = str(p.get("title") or "Video walls") if main else f"Cameras {socket.gethostname()}"
+        return Response(json.dumps({"name": title, "short_name": "Screens" if main else "Cameras", "start_url": "/screens" if main else "/cameras",
                                     "scope": "/", "display": "standalone", "background_color": "#0d1117", "theme_color": "#161b22",
                                     "icons": [{"src": f"/cameras-icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png"} for n in (180, 192, 512)]}),
                         mimetype="application/manifest+json")

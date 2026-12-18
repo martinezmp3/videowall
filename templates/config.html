@@ -1,9 +1,10 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+{% include "_vw.html" %}
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Config — VideoWall</title>
-<link rel="stylesheet" href="/static/bootstrap.min.css">
+<link rel="stylesheet" href="{{ request.script_root }}/static/bootstrap.min.css">
 <style>
 body{background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column}
 .navbar{background:#161b22!important;border-bottom:1px solid #30363d}
@@ -58,12 +59,13 @@ footer a:hover{color:#8b949e}
 </style>
 </head>
 <body>
+{% include "_vwnav.html" %}
 <nav class="navbar navbar-dark mb-0 px-3 py-2">
   <span class="navbar-brand fw-bold" style="font-size:1.05rem">VideoWall Config</span>
   <div class="d-flex gap-2">
-    <a href="/" class="btn btn-outline-secondary btn-sm">Layout</a>
-    <a href="/dashboard" class="btn btn-outline-secondary btn-sm">Status</a>
-    <a href="/logout" class="btn btn-outline-danger btn-sm">Logout</a>
+    <a href="{{ url_for('layout_page') }}" class="btn btn-outline-secondary btn-sm">Layout</a>
+    <a href="{{ request.script_root }}/dashboard" class="btn btn-outline-secondary btn-sm">Status</a>
+    <a href="{{ request.script_root }}/logout" class="btn btn-outline-danger btn-sm">Logout</a>
   </div>
 </nav>
 
@@ -96,7 +98,7 @@ footer a:hover{color:#8b949e}
         {% for cam in cfg.get('cameras',[]) %}
         <div class="col-6 col-md-4 col-lg-3">
           <div class="cam-card">
-            <img src="/static/snapshots/{{ cam.id }}.jpg" id="snap-{{ cam.id }}" data-cam="{{ cam.id }}"
+            <img src="{{ request.script_root }}/static/snapshots/{{ cam.id }}.jpg" id="snap-{{ cam.id }}" data-cam="{{ cam.id }}"
                  onerror="autoSnap(this)">
             <div class="cam-overlay">
               <span class="overlay-btn" onclick="refreshSnap('{{ cam.id }}')">&#x21bb;</span>
@@ -120,12 +122,12 @@ footer a:hover{color:#8b949e}
               </div>
               <div class="mt-2 d-flex gap-1 flex-wrap">
                 {% if cam.substream %}
-                <form method="post" action="/api/camera/toggle-sub" style="display:inline">
+                <form method="post" action="{{ request.script_root }}/api/camera/toggle-sub" style="display:inline">
                   <input type="hidden" name="cam_id" value="{{ cam.id }}">
                   <button class="btn btn-outline-warning btn-xs">Hi/Low</button>
                 </form>
                 {% endif %}
-                <form method="post" action="/api/camera/delete" style="display:inline" onsubmit="return confirm('Remove {{ cam.name }}?')">
+                <form method="post" action="{{ request.script_root }}/api/camera/delete" style="display:inline" onsubmit="return confirm('Remove {{ cam.name }}?')">
                   <input type="hidden" name="cam_id" value="{{ cam.id }}">
                   <button class="btn btn-outline-danger btn-xs">Remove</button>
                 </form>
@@ -137,7 +139,7 @@ footer a:hover{color:#8b949e}
       </div>
 
       <div class="section-lbl">Add Camera</div>
-      <form method="post" action="/api/camera/add">
+      <form method="post" action="{{ request.script_root }}/api/camera/add">
         <div class="row g-2">
           <div class="col-md-2"><label>ID (no spaces)</label><input name="cam_id" class="form-control form-control-sm" placeholder="cam_entrance" required></div>
           <div class="col-md-2"><label>Display Name</label><input name="cam_name" class="form-control form-control-sm" placeholder="Entrance" required></div>
@@ -162,7 +164,7 @@ footer a:hover{color:#8b949e}
       <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center">
           <span><span class="badge badge-pl me-2">{{ pl.id }}</span>{{ pl.name }}</span>
-          <form method="post" action="/api/playlist/delete" style="display:inline" onsubmit="return confirm('Delete playlist {{ pl.name }}?')">
+          <form method="post" action="{{ request.script_root }}/api/playlist/delete" style="display:inline" onsubmit="return confirm('Delete playlist {{ pl.name }}?')">
             <input type="hidden" name="pl_id" value="{{ pl.id }}">
             <button class="btn btn-outline-danger btn-xs">Delete Playlist</button>
           </form>
@@ -170,7 +172,7 @@ footer a:hover{color:#8b949e}
         <div class="card-body">
           {% for step_idx, step in enumerate(pl.get('rotation',[])) %}
           <div class="step-block">
-            <form method="post" action="/api/playlist/step/update">
+            <form method="post" action="{{ request.script_root }}/api/playlist/step/update">
               <input type="hidden" name="pl_id" value="{{ pl.id }}">
               <input type="hidden" name="step_idx" value="{{ step_idx }}">
               <div class="row g-2 align-items-end mb-2">
@@ -215,7 +217,7 @@ footer a:hover{color:#8b949e}
                         {% endfor %}
                       </select>
                       <img id="pi-{{ pl.id }}_{{ step_idx }}_{{ pos }}"
-                           src="{{ '/static/snapshots/' + assigned + '.jpg' if assigned else '' }}"
+                           src="{{ request.script_root + '/static/snapshots/' + assigned + '.jpg' if assigned else '' }}"
                            class="pos-preview {{ 'hidden' if not assigned else '' }}"
                            onerror="this.classList.add('hidden')">
                     </div>
@@ -231,14 +233,14 @@ footer a:hover{color:#8b949e}
                 <button type="submit" form="dl_{{ pl.id }}_{{ step_idx }}" class="btn btn-outline-danger btn-xs" onclick="return confirm('Remove step?')">Delete</button>
               </div>
             </form>
-            <form id="mv_{{ pl.id }}_{{ step_idx }}_up" method="post" action="/api/playlist/step/move"><input type="hidden" name="pl_id" value="{{ pl.id }}"><input type="hidden" name="step_idx" value="{{ step_idx }}"><input type="hidden" name="direction" value="up"></form>
-            <form id="mv_{{ pl.id }}_{{ step_idx }}_dn" method="post" action="/api/playlist/step/move"><input type="hidden" name="pl_id" value="{{ pl.id }}"><input type="hidden" name="step_idx" value="{{ step_idx }}"><input type="hidden" name="direction" value="down"></form>
-            <form id="dl_{{ pl.id }}_{{ step_idx }}" method="post" action="/api/playlist/step/delete"><input type="hidden" name="pl_id" value="{{ pl.id }}"><input type="hidden" name="step_idx" value="{{ step_idx }}"></form>
+            <form id="mv_{{ pl.id }}_{{ step_idx }}_up" method="post" action="{{ request.script_root }}/api/playlist/step/move"><input type="hidden" name="pl_id" value="{{ pl.id }}"><input type="hidden" name="step_idx" value="{{ step_idx }}"><input type="hidden" name="direction" value="up"></form>
+            <form id="mv_{{ pl.id }}_{{ step_idx }}_dn" method="post" action="{{ request.script_root }}/api/playlist/step/move"><input type="hidden" name="pl_id" value="{{ pl.id }}"><input type="hidden" name="step_idx" value="{{ step_idx }}"><input type="hidden" name="direction" value="down"></form>
+            <form id="dl_{{ pl.id }}_{{ step_idx }}" method="post" action="{{ request.script_root }}/api/playlist/step/delete"><input type="hidden" name="pl_id" value="{{ pl.id }}"><input type="hidden" name="step_idx" value="{{ step_idx }}"></form>
           </div>
           {% endfor %}
 
           <div class="section-lbl">Add Step</div>
-          <form method="post" action="/api/playlist/step/add">
+          <form method="post" action="{{ request.script_root }}/api/playlist/step/add">
             <input type="hidden" name="pl_id" value="{{ pl.id }}">
             <div class="row g-2 align-items-end">
               <div class="col-md-3"><label>Step Name</label><input name="step_name" class="form-control form-control-sm" placeholder="e.g. Front Door Full" required></div>
@@ -258,7 +260,7 @@ footer a:hover{color:#8b949e}
       {% endfor %}
 
       <div class="section-lbl">New Playlist</div>
-      <form method="post" action="/api/playlist/add">
+      <form method="post" action="{{ request.script_root }}/api/playlist/add">
         <div class="row g-2 align-items-end">
           <div class="col-md-2"><label>Playlist ID</label><input name="pl_id" class="form-control form-control-sm" placeholder="pl_weekend" required></div>
           <div class="col-md-3"><label>Display Name</label><input name="pl_name" class="form-control form-control-sm" placeholder="Weekend Mode" required></div>
@@ -277,7 +279,7 @@ footer a:hover{color:#8b949e}
                   onclick="toggleMonRename({{ mon_idx }}, '{{ mon.name|replace("'","\'") }}')">Rename</button>
         </div>
         <div id="monrename-{{ mon_idx }}" style="display:none;padding:.5rem 1rem;background:#1c2128;border-bottom:1px solid #30363d">
-          <form method="post" action="/api/monitor/rename" class="d-flex gap-2 align-items-center">
+          <form method="post" action="{{ request.script_root }}/api/monitor/rename" class="d-flex gap-2 align-items-center">
             <input type="hidden" name="monitor_id" value="{{ mon_idx+1 }}">
             <input type="text" name="name" id="moninput-{{ mon_idx }}"
                    class="form-control form-control-sm" style="max-width:280px"
@@ -290,7 +292,7 @@ footer a:hover{color:#8b949e}
         <div class="card-body">
 
           <div class="mb-3 d-flex align-items-center gap-3">
-            <form method="post" action="/api/schedule/set-default" class="d-flex align-items-center gap-2">
+            <form method="post" action="{{ request.script_root }}/api/schedule/set-default" class="d-flex align-items-center gap-2">
               <input type="hidden" name="monitor_id" value="{{ mon_idx+1 }}">
               <label class="mb-0" style="white-space:nowrap">Default Playlist (no rule active):</label>
               <select name="playlist" class="form-select form-select-sm" style="width:auto">
@@ -316,7 +318,7 @@ footer a:hover{color:#8b949e}
                   onclick="openRuleEdit({{ mon_idx+1 }}, {{ rule_idx }}, '{{ rule.name }}', '{{ rule.playlist }}', {{ rule.get('days',[]) | tojson }}, '{{ rule.start }}', '{{ rule.end }}')">
                   Edit
                 </button>
-                <form method="post" action="/api/schedule/delete" onsubmit="return confirm('Remove this rule?')" style="display:inline">
+                <form method="post" action="{{ request.script_root }}/api/schedule/delete" onsubmit="return confirm('Remove this rule?')" style="display:inline">
                   <input type="hidden" name="monitor_id" value="{{ mon_idx+1 }}">
                   <input type="hidden" name="rule_idx" value="{{ rule_idx }}">
                   <button class="btn btn-outline-danger btn-xs">Remove</button>
@@ -327,7 +329,7 @@ footer a:hover{color:#8b949e}
           {% endfor %}
 
           <div class="section-lbl">Add Schedule Rule</div>
-          <form method="post" action="/api/schedule/add">
+          <form method="post" action="{{ request.script_root }}/api/schedule/add">
             <input type="hidden" name="monitor_id" value="{{ mon_idx+1 }}">
             <div class="row g-2 mb-2">
               <div class="col-md-2"><label>Rule Name</label><input name="rule_name" class="form-control form-control-sm" placeholder="Business Hours" required></div>
@@ -360,7 +362,7 @@ footer a:hover{color:#8b949e}
       <div class="card">
         <div class="card-header">Email Alerts</div>
         <div class="card-body">
-          <form method="post" action="/api/system/save">
+          <form method="post" action="{{ request.script_root }}/api/system/save">
             <div class="row g-3">
               <div class="col-md-4"><label>Gmail Address (sender)</label><input type="email" name="email_from" class="form-control form-control-sm" value="{{ cfg.system.alert_email_from or '' }}"></div>
               <div class="col-md-4"><label>Alert Recipient</label><input type="email" name="email_to" class="form-control form-control-sm" value="{{ cfg.system.alert_email_to or '' }}"></div>
@@ -392,11 +394,11 @@ footer a:hover{color:#8b949e}
           <div class="row g-3 align-items-end">
             <div class="col-auto">
               <p style="color:#adbac7;font-size:.85rem;margin-bottom:.5rem">Download the full configuration as a YAML file.</p>
-              <a href="/api/backup" class="btn btn-outline-primary btn-sm">Download Backup</a>
+              <a href="{{ request.script_root }}/api/backup" class="btn btn-outline-primary btn-sm">Download Backup</a>
             </div>
             <div class="col-md-6">
               <p style="color:#adbac7;font-size:.85rem;margin-bottom:.5rem">Restore a previously downloaded backup. <strong style="color:#e6edf3">Overwrites all current settings. No reboot needed.</strong></p>
-              <form method="post" action="/api/restore" enctype="multipart/form-data" class="d-flex gap-2 align-items-center">
+              <form method="post" action="{{ request.script_root }}/api/restore" enctype="multipart/form-data" class="d-flex gap-2 align-items-center">
                 <input type="file" name="backup_file" accept=".yml,.yaml" class="form-control form-control-sm" required style="max-width:280px">
                 <button type="submit" class="btn btn-warning btn-sm"
                         onclick="return confirm('Restore this backup? All current settings will be replaced.')">
@@ -464,7 +466,7 @@ footer a:hover{color:#8b949e}
             <li>TV shows setup instructions — <strong style="color:#e6edf3">no reboot needed</strong></li>
           </ul>
           <button class="btn btn-danger btn-sm" onclick="showResetConfirm()">Factory Reset…</button>
-          <form id="reset-form" method="post" action="/api/factory-reset" style="display:none" class="mt-3">
+          <form id="reset-form" method="post" action="{{ request.script_root }}/api/factory-reset" style="display:none" class="mt-3">
             <div class="alert alert-danger py-2">
               <strong>This cannot be undone.</strong> Type <code>RESET</code> to confirm:
             </div>
@@ -1149,7 +1151,7 @@ function addCamera(ip, mainUrl, subUrl) {
         <h6 class="modal-title">Edit Camera</h6>
         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
       </div>
-      <form method="post" action="/api/camera/update">
+      <form method="post" action="{{ request.script_root }}/api/camera/update">
         <div class="modal-body">
           <input type="hidden" name="cam_id" id="edit_cam_id">
           <div class="row g-3">
@@ -1197,7 +1199,7 @@ function addCamera(ip, mainUrl, subUrl) {
         <h6 class="modal-title">Edit Schedule Rule</h6>
         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
       </div>
-      <form method="post" action="/api/schedule/update">
+      <form method="post" action="{{ request.script_root }}/api/schedule/update">
         <div class="modal-body">
           <input type="hidden" name="monitor_id" id="edit_mon_id">
           <input type="hidden" name="rule_idx"   id="edit_rule_idx">
@@ -1253,7 +1255,7 @@ function addCamera(ip, mainUrl, subUrl) {
   &middot; v{{ VERSION }}
 </footer>
 
-<script src="/static/bootstrap.bundle.min.js"></script>
+<script src="{{ request.script_root }}/static/bootstrap.bundle.min.js"></script>
 <script>
 // Activate correct tab from URL hash on page load
 const hash = location.hash;
@@ -1327,7 +1329,7 @@ function updateSlotPreview(sel) {
   const img = document.getElementById('pi-' + key);
   if (!img) return;
   if (sel.value) {
-    img.src = '/static/snapshots/' + sel.value + '.jpg?t=' + Date.now();
+    img.src = (window.VW_BASE||'') + '/static/snapshots/' + sel.value + '.jpg?t=' + Date.now();
     img.classList.remove('hidden');
   } else {
     img.src = '';
@@ -1448,7 +1450,7 @@ function ethModeToggle() {
 function saveEth() {
   const mode = document.getElementById('eth-mode').value;
   const form = document.createElement('form');
-  form.method = 'POST'; form.action = '/api/network/eth';
+  form.method = 'POST'; form.action = vwUrl('/api/network/eth');
   const add = (n,v) => { const i=document.createElement('input'); i.name=n; i.value=v; form.appendChild(i); };
   add('mode', mode);
   if (mode === 'static') {

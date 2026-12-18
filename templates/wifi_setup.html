@@ -1,9 +1,10 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+{% include "_vw.html" %}
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VideoWall — Connect to WiFi</title>
-<link rel="stylesheet" href="/static/bootstrap.min.css">
+<link rel="stylesheet" href="{{ request.script_root }}/static/bootstrap.min.css">
 <style>
 body{background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:1.5rem 1rem}
 .card{background:#161b22;border:1px solid #30363d;border-radius:12px;width:100%;max-width:480px}
@@ -73,7 +74,7 @@ label{color:#8b949e;font-size:.78rem;margin-bottom:.3rem;display:block}
   After connecting to WiFi, open <strong>https://&lt;device-ip&gt;</strong> for full configuration.
 </div>
 
-<script src="/static/bootstrap.bundle.min.js"></script>
+<script src="{{ request.script_root }}/static/bootstrap.bundle.min.js"></script>
 <script>
 let selectedNet = null;
 
