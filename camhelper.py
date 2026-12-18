@@ -8,7 +8,7 @@ Add to video wall.
   cameras.db    what was found, plus history (SQLite)
   helper.json   settings and secrets, mode 600, never sent to the browser
 """
-import hashlib, json, os, re, socket, sqlite3, ssl, subprocess, threading, time
+import base64, hashlib, json, os, re, socket, sqlite3, ssl, subprocess, threading, time
 import urllib.error, urllib.parse, urllib.request
 import ipaddress
 from concurrent.futures import ThreadPoolExecutor
@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS history(ts REAL, device_id INTEGER, kind TEXT, text T
 CREATE INDEX IF NOT EXISTS history_dev ON history(device_id, ts);
 CREATE TABLE IF NOT EXISTS heal(key TEXT PRIMARY KEY, since REAL, tries INTEGER, last REAL, alerted INTEGER, day TEXT,
   daytries INTEGER, times TEXT);
+CREATE TABLE IF NOT EXISTS push_subs(id INTEGER PRIMARY KEY, endpoint TEXT UNIQUE, p256dh TEXT, auth TEXT, name TEXT,
+  added REAL, last_ok REAL, fails INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, device_id INTEGER, title TEXT, text TEXT, result TEXT);
 """
 
@@ -1341,6 +1343,9 @@ def deliver(s, payload):
             out["mqtt"] = "sent"
         except Exception as e:
             out["mqtt"] = f"not sent ({e if isinstance(e, OSError) and str(e) else type(e).__name__})"
+    phones = push_phones(payload)
+    if phones:
+        out["phones"] = phones
     if s["protect_alarm"]:
         try:
             protect(s, f"/alarm-manager/webhook/{urllib.parse.quote(s['protect_alarm'])}", "POST", raw=True)
@@ -1512,6 +1517,160 @@ def heal(s, now=None, restart=None):
             heal_save({**row, "since": 0, "tries": 0, "alerted": 0, "times": "", "last": row["last"]})   # keep today's count
             continue
         heal_drop(key)
+
+
+# ── Alerts on phones (Web Push: the cameras page added to the Home Screen) ────
+# iPhone (iOS 16.4+) and Android accept push messages for a web page that was added to the Home Screen.
+# Messages are encrypted for each phone (RFC 8291) and signed with this video wall's own key (VAPID, RFC 8292).
+PUSH_HOSTS = re.compile(r"^(web\.push\.apple\.com|fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|[\w-]+\.notify\.windows\.com)$")
+
+
+def b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def b64d(s):
+    return base64.urlsafe_b64decode(str(s) + "=" * (-len(str(s)) % 4))
+
+
+def vapid_keys():
+    """(private key PEM, public key) for signing push messages, made once per video wall."""
+    with _set_lock:
+        s = load_settings()
+        if s.get("vapid_priv"):
+            return s["vapid_priv"], s["vapid_pub"]
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    k = ec.generate_private_key(ec.SECP256R1())
+    priv = k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+    pub = b64u(k.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
+    s = load_settings()
+    if not s.get("vapid_priv"):
+        s.update(vapid_priv=priv, vapid_pub=pub)
+        save_settings(s)
+    return s["vapid_priv"], s["vapid_pub"]
+
+
+def push_ready():
+    import importlib.util
+    return importlib.util.find_spec("cryptography") is not None
+
+
+def webpush_body(p256dh, auth, data, salt=None, eph=None):
+    """Encrypt one message for one phone (aes128gcm, RFC 8291)."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    peer = b64d(p256dh)
+    peer_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), peer)
+    eph = eph or ec.generate_private_key(ec.SECP256R1())
+    eph_pub = eph.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    hk = lambda salt_, info, n, key: HKDF(hashes.SHA256(), n, salt_, info).derive(key)
+    ikm = hk(b64d(auth), b"WebPush: info\x00" + peer + eph_pub, 32, eph.exchange(ec.ECDH(), peer_key))
+    salt = salt or os.urandom(16)
+    cek = hk(salt, b"Content-Encoding: aes128gcm\x00", 16, ikm)
+    nonce = hk(salt, b"Content-Encoding: nonce\x00", 12, ikm)
+    return salt + (4096).to_bytes(4, "big") + bytes([len(eph_pub)]) + eph_pub + AESGCM(cek).encrypt(nonce, data + b"\x02", None)
+
+
+def vapid_header(endpoint):
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    priv, pub = vapid_keys()
+    u = urllib.parse.urlsplit(endpoint)
+    claims = {"aud": f"https://{u.netloc}", "exp": int(time.time()) + 12 * 3600, "sub": "https://github.com/martinezmp3/videowall"}
+    head = b64u(json.dumps({"typ": "JWT", "alg": "ES256"}).encode()) + "." + b64u(json.dumps(claims).encode())
+    key = serialization.load_pem_private_key(priv.encode(), None)
+    r, s = decode_dss_signature(key.sign(head.encode(), ec.ECDSA(hashes.SHA256())))
+    return f"vapid t={head}.{b64u(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}, k={pub}"
+
+
+def push_endpoint_ok(url):
+    u = urllib.parse.urlsplit(str(url))
+    return u.scheme == "https" and bool(PUSH_HOSTS.match(u.hostname or "")) and len(str(url)) < 1000
+
+
+def webpush(sub, data, ttl=86400):
+    """Send one message to one phone. Raises urllib.error.HTTPError when the push service refuses it."""
+    if not push_endpoint_ok(sub["endpoint"]):
+        raise ValueError("not a known push service")
+    req = urllib.request.Request(sub["endpoint"], data=webpush_body(sub["p256dh"], sub["auth"], data), method="POST",
+                                 headers={"Content-Encoding": "aes128gcm", "Content-Type": "application/octet-stream",
+                                          "TTL": str(ttl), "Urgency": "high", "Authorization": vapid_header(sub["endpoint"])})
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    with op.open(req, timeout=15) as r:
+        r.read(1000)
+
+
+def push_phones(payload):
+    """Send an alert to every phone that turned alerts on. Returns '' when there is none, else 'sent' or what went wrong."""
+    with Db() as c:
+        subs = [dict(r) for r in c.execute("SELECT * FROM push_subs")]
+    if not subs:
+        return ""
+    if not push_ready():
+        return "not sent (this video wall is missing python3-cryptography)"
+    data = json.dumps({"title": payload["title"], "body": payload["message"][:1500], "url": "/cameras"}).encode()
+    ok, bad = 0, []
+    for sub in subs:
+        try:
+            webpush(sub, data)
+            ok += 1
+            with Db() as c:
+                c.execute("UPDATE push_subs SET last_ok=?, fails=0 WHERE id=?", (time.time(), sub["id"]))
+            continue
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):
+                with Db() as c:
+                    c.execute("DELETE FROM push_subs WHERE id=?", (sub["id"],))
+                bad.append(f"{sub['name']}: alerts were turned off on that phone, so it was removed")
+                continue
+            why = f"error {e.code}"
+        except Exception as e:
+            why = getattr(e, "reason", None) or type(e).__name__
+        bad.append(f"{sub['name']}: not sent ({why})")
+        with Db() as c:
+            c.execute("UPDATE push_subs SET fails=fails+1 WHERE id=?", (sub["id"],))
+    return "sent" if not bad else f"sent to {ok} of {len(subs)}; " + "; ".join(bad)
+
+
+def app_icon(size):
+    """A plain Home Screen icon (camera on dark blue), drawn without extra packages."""
+    import struct
+    import zlib
+    rows = []
+    for y in range(size):
+        row = bytearray([0])
+        for x in range(size):
+            fx, fy = x / size, y / size
+            body = 0.2 < fx < 0.66 and 0.33 < fy < 0.67
+            lens = 0.66 <= fx < 0.8 and abs(fy - 0.5) < 0.06 + (fx - 0.66) * 0.8
+            dot = (fx - 0.31) ** 2 + (fy - 0.45) ** 2 < 0.0018
+            row += bytes((248, 81, 73)) if dot else bytes((88, 166, 255)) if body or lens else bytes((13, 17, 23))
+        rows.append(bytes(row))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+
+
+SERVICE_WORKER = """self.addEventListener("install", function () { self.skipWaiting(); });
+self.addEventListener("activate", function (e) { e.waitUntil(self.clients.claim()); });
+self.addEventListener("push", function (e) {
+  var d = {};
+  try { d = e.data ? e.data.json() : {}; } catch (x) { d = { body: e.data ? e.data.text() : "" }; }
+  e.waitUntil(self.registration.showNotification(d.title || "Video wall", { body: d.body || "", data: { url: d.url || "/cameras" } }));
+});
+self.addEventListener("notificationclick", function (e) {
+  e.notification.close();
+  var url = (e.notification.data && e.notification.data.url) || "/cameras";
+  e.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(function (list) {
+    for (var i = 0; i < list.length; i++) { if ("focus" in list[i]) { return list[i].focus(); } }
+    return self.clients.openWindow(url);
+  }));
+});
+"""
 
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
@@ -1976,6 +2135,61 @@ def register(app, login_required, load_config, save_config):
         except UnifiError as e:
             return jsonify({"ok": False, "msg": str(e)}), 400
 
+    @bp.route("/sw.js")
+    def service_worker():
+        return Response(SERVICE_WORKER, mimetype="application/javascript", headers={"Cache-Control": "no-cache"})
+
+    @bp.route("/manifest.webmanifest")
+    def manifest():
+        return Response(json.dumps({"name": f"Cameras {socket.gethostname()}", "short_name": "Cameras", "start_url": "/cameras",
+                                    "scope": "/", "display": "standalone", "background_color": "#0d1117", "theme_color": "#161b22",
+                                    "icons": [{"src": f"/cameras-icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png"} for n in (180, 192, 512)]}),
+                        mimetype="application/manifest+json")
+
+    icons = {}
+
+    @bp.route("/cameras-icon-<int:size>.png")
+    def icon(size):
+        if size not in (180, 192, 512):
+            return "", 404
+        if size not in icons:
+            icons[size] = app_icon(size)
+        return Response(icons[size], mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+    @bp.route("/api/cameras/push")
+    @login_required
+    def push_list():
+        with Db() as c:
+            phones = [dict(r) for r in c.execute("SELECT id,name,added,last_ok,fails FROM push_subs ORDER BY added")]
+        if not push_ready():
+            return jsonify({"ready": False, "phones": phones, "msg": "This video wall is missing the python3-cryptography package."})
+        return jsonify({"ready": True, "key": vapid_keys()[1], "phones": phones})
+
+    @bp.route("/api/cameras/push", methods=["POST"])
+    @login_required
+    def push_add():
+        b = json_body()
+        sub = isinstance(b, dict) and b.get("subscription")
+        keys = isinstance(sub, dict) and sub.get("keys")
+        if not (isinstance(keys, dict) and push_endpoint_ok(sub.get("endpoint", "")) and
+                re.fullmatch(r"[\w-]{80,100}", str(keys.get("p256dh", ""))) and re.fullmatch(r"[\w-]{16,30}", str(keys.get("auth", "")))):
+            return jsonify({"ok": False, "msg": "This phone gave an unexpected answer. Alerts were not turned on."}), 400
+        name = str(b.get("name") or "").strip()[:60] or "Phone"
+        with Db() as c:
+            c.execute("INSERT INTO push_subs(endpoint,p256dh,auth,name,added) VALUES(?,?,?,?,?) "
+                      "ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth, name=excluded.name, fails=0",
+                      (sub["endpoint"], keys["p256dh"], keys["auth"], name, time.time()))
+        return jsonify({"ok": True, "msg": f"Alerts are on for {name}."})
+
+    @bp.route("/api/cameras/push/<int:pid>/delete", methods=["POST"])
+    @login_required
+    def push_delete(pid):
+        if json_body() is None:
+            return jsonify({"ok": False, "msg": "Bad request"}), 400
+        with Db() as c:
+            c.execute("DELETE FROM push_subs WHERE id=?", (pid,))
+        return jsonify({"ok": True})
+
     @bp.route("/api/cameras/alerts")
     @login_required
     def alerts():
@@ -1997,10 +2211,12 @@ def register(app, login_required, load_config, save_config):
         if json_body() is None:
             return jsonify({"ok": False, "msg": "Bad request"}), 400
         s = load_settings()
-        if not (s["alert_webhook"] or s["mqtt_host"] or s["protect_alarm"]):
-            return jsonify({"ok": False, "msg": "Save at least one place to send alerts first."}), 400
+        with Db() as c:
+            phones = c.execute("SELECT COUNT(*) FROM push_subs").fetchone()[0]
+        if not (s["alert_webhook"] or s["mqtt_host"] or s["protect_alarm"] or phones):
+            return jsonify({"ok": False, "msg": "Turn on alerts on a phone, or save another place to send alerts, first."}), 400
         res = alert("test", "Test alert", "This is a test from the video wall camera helper. Alerts reach you here.", wait=True)
-        names = {"app": "Phone app", "mqtt": "MQTT", "unifi": "UniFi Protect"}
+        names = {"app": "App address", "mqtt": "MQTT", "unifi": "UniFi Protect", "phones": "Phones"}
         msg = ". ".join(f"{names[k]}: {v}" for k, v in res.items())
         return jsonify({"ok": all(v == "sent" for v in res.values()), "msg": msg}), 200
 

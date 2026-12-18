@@ -4,6 +4,12 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Cameras — VideoWall</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/cameras-icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Cameras">
+<meta name="theme-color" content="#161b22">
 <style>
 :root{--bg:#0d1117;--panel:#161b22;--panel2:#1c2128;--line:#30363d;--text:#e6edf3;--muted:#9aa4ae;--accent:#58a6ff;--green:#3fb950;--amber:#d29922;--red:#f85149}
 *{box-sizing:border-box}[hidden]{display:none!important}
@@ -117,10 +123,16 @@ dialog h3{margin:0 0 .5rem}dialog .acts{justify-content:flex-end;margin-top:1rem
       <div><h3>Automatic restart</h3>
         <label class="chk"><input type="checkbox" id="auto_restart"> Restart a camera automatically when it stays down</label>
         <p class="note">After a camera is offline for about 5 minutes, or its recorder reports video loss for 5 minutes, its switch port power is turned off and on. If it is still down 10 minutes later it gets one more try, and no more than 2 a day. Ports that feed a switch, access point, door hub, recorder or more than one device are never touched. When more than 3 cameras go down together nothing is restarted: that points to a switch, power or network problem, and the admins get one alert instead.</p></div>
+      <div><h3>Alerts on phones</h3>
+        <p class="note" id="pushnote">Checking this phone…</p>
+        <p class="note">On an iPhone (iOS 16.4 or newer): open this page in Safari, tap Share, then Add to Home Screen. Open Cameras from the Home Screen, log in, come back here and press the button. Each person does this on their own phone.</p>
+        <label>Name of this phone<input id="pushname" placeholder="Manager's iPhone" autocomplete="off"></label>
+        <div class="acts"><button type="button" class="btn go" id="pushon">Turn on alerts on this phone</button></div>
+        <div id="phones"></div></div>
       <div><h3>Alerts to admins</h3>
         <p class="note">An alert goes out when a camera does not come back after the restarts, cannot be restarted from here, when many cameras go down together, or when a recorder stops answering for 15 minutes. A second message follows when it works again.</p>
         <label>Site name shown in alerts<input id="site_name" placeholder="Store name"></label>
-        <label>Phone app address <span class="sub" id="hooks"></span><input id="alert_webhook" type="password" autocomplete="off" placeholder="https://..."></label>
+        <label>App address (optional, for other systems) <span class="sub" id="hooks"></span><input id="alert_webhook" type="password" autocomplete="off" placeholder="https://..."></label>
         <p class="note">Each alert is sent here as JSON (title, message, camera, port, time, page address). Leave empty to keep the saved one. <button type="button" class="lnk" id="hookx" hidden>Remove the saved address</button></p>
         <label>UniFi Protect alarm webhook ID<input id="protect_alarm" autocomplete="off" placeholder="last part of the trigger address"></label>
         <p class="note">In UniFi Protect, Alarm Manager, create an alarm with Webhook as the trigger and a notification to the admins as the action. Paste the ID from its trigger address here. It uses the Protect key above. UniFi shows its own alarm text, so the details are on this page.</p>
@@ -270,8 +282,25 @@ function settings(){var s=D.settings;
   $("hooks").textContent=s.has_webhook?"(saved: "+s.webhook_host+")":"(none)";$("hookx").hidden=!s.has_webhook;$("mqpws").textContent=s.has_mqtt_pw?"(saved)":"(empty)";
   if(formLoaded)return;formLoaded=true;$("enabled").checked=s.enabled;$("auto_restart").checked=s.auto_restart;$("mqtt_tls").checked=s.mqtt_tls;
   ["unifi_host","unifi_site","cam_user","subnets","site_name","protect_alarm","mqtt_host","mqtt_port","mqtt_user","mqtt_topic"].forEach(function(k){$(k).value=s[k]==null?"":s[k]})}
+function b64key(s){s=s.replace(/-/g,"+").replace(/_/g,"/");s+="===".slice((s.length+3)%4);var r=atob(s),a=new Uint8Array(r.length);for(var i=0;i<r.length;i++)a[i]=r.charCodeAt(i);return a}
+var pushInfo=null,canPush="serviceWorker" in navigator&&"PushManager" in window&&"Notification" in window;
+if(canPush)navigator.serviceWorker.register("/sw.js").catch(function(){});
+function phones(){api("/api/cameras/push").then(function(j){pushInfo=j;var L=$("phones");L.textContent="";
+  var ios=/iPhone|iPad/.test(navigator.userAgent),home=navigator.standalone===true||matchMedia("(display-mode: standalone)").matches;
+  $("pushnote").className="note";
+  $("pushnote").textContent=!j.ready?j.msg:!window.isSecureContext?"Open this page at its https:// address (the one used from outside the store) to turn on alerts.":!canPush?(ios&&!home?"Add this page to the Home Screen first and open it from there. Safari only allows alerts for Home Screen apps.":"This browser cannot receive alerts."):
+    Notification.permission==="denied"?"Alerts are blocked for this page. Allow them in the phone's Settings, Notifications, Cameras.":"This phone can receive alerts.";
+  $("pushon").disabled=!j.ready||!canPush;
+  j.phones.forEach(function(p){var r=el("div","acts"),b=el("button","btn","Remove");r.style.alignItems="center";r.style.marginBottom=".4rem";b.type="button";
+    r.appendChild(el("span",p.fails?"bad":"",p.name+" · added "+new Date(p.added*1000).toLocaleDateString()+(p.last_ok?" · last alert "+new Date(p.last_ok*1000).toLocaleString():"")+(p.fails?" · last "+p.fails+" failed":"")));
+    b.onclick=function(){api("/api/cameras/push/"+p.id+"/delete",{}).then(phones).catch(function(x){toast(x.message,true)})};r.appendChild(b);L.appendChild(r)})}).catch(function(){})}
+$("pushon").onclick=function(){var b=this;if(!pushInfo||!pushInfo.ready)return;b.disabled=true;
+  Notification.requestPermission().then(function(p){if(p!=="granted")throw new Error("Alerts were not allowed on this phone.");return navigator.serviceWorker.ready})
+  .then(function(reg){return reg.pushManager.getSubscription().then(function(s){return s||reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64key(pushInfo.key)})})})
+  .then(function(sub){return api("/api/cameras/push",{subscription:sub.toJSON(),name:$("pushname").value})})
+  .then(function(j){toast(j.msg+" Press Send test alert to try it.");phones()}).catch(function(x){toast(x.message,true)}).then(function(){b.disabled=false})};
 function alertsList(){api("/api/cameras/alerts").then(function(j){var L=$("alist");L.textContent="";
-  var names={app:"phone app",mqtt:"MQTT",unifi:"UniFi"};
+  var names={app:"app address",mqtt:"MQTT",unifi:"UniFi",phones:"phones"};
   if(!j.alerts.length)L.appendChild(el("p","note","No alerts yet."));
   j.alerts.slice(0,15).forEach(function(a){var x=el("div","");x.style.borderBottom="1px solid var(--line)";x.style.padding=".5rem 0";
     x.appendChild(el("b",a.kind==="back"?"":a.kind==="test"?"":"bad",a.title));x.appendChild(el("div","note",new Date(a.ts*1000).toLocaleString()));
@@ -290,7 +319,8 @@ $("atest").onclick=function(){var b=this;b.disabled=true;toast("Sending…");api
 [].forEach.call(document.querySelectorAll("[data-test]"),function(b){b.onclick=function(){b.disabled=true;api("/api/cameras/unifi-test",{app:b.dataset.test}).then(function(j){toast(j.msg)}).catch(function(x){toast(x.message,true)}).then(function(){b.disabled=false})}});
 [].forEach.call(document.querySelectorAll("[data-job]"),function(b){b.onclick=function(){api("/api/cameras/run",{job:b.dataset.job}).then(function(){toast("Started. Progress shows at the top.");setTimeout(load,4000)}).catch(function(x){toast(x.message,true)})}});
 [].forEach.call(document.querySelectorAll("[data-t]"),function(b){b.onclick=function(){[].forEach.call(document.querySelectorAll("[data-t]"),function(x){x.setAttribute("aria-selected",String(x===b));$(x.dataset.t).hidden=x!==b})}});
-function load(){alertsList();return api("/api/cameras").then(function(j){D=j;render()}).catch(function(x){toast("Could not load: "+x.message,true)})}
+var phonesLoaded=false;
+function load(){alertsList();if(!phonesLoaded){phonesLoaded=true;phones()}return api("/api/cameras").then(function(j){D=j;render()}).catch(function(x){toast("Could not load: "+x.message,true)})}
 load();setInterval(function(){if(!document.hidden)load()},15000);
 })();
 </script>

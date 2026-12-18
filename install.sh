@@ -29,7 +29,7 @@ info "Installing system packages..."
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
     git curl wget \
-    python3 python3-pip python3-pil \
+    python3 python3-pip python3-pil python3-cryptography \
     mpv ffmpeg \
     xorg x11-xserver-utils xdotool \
     feh scrot \
